@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>PVM 测试图</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #stage { position: fixed; inset: 0; }
+  #stage div { position: absolute; }
+  #label {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    font: 600 20px -apple-system, "PingFang SC", sans-serif; color: #808080;
+    background: rgba(0,0,0,0.55); padding: 6px 14px; border-radius: 6px;
+    opacity: 0; transition: opacity 0.4s; pointer-events: none; white-space: nowrap;
+  }
+  #help {
+    position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    font: 15px/1.6 -apple-system, "PingFang SC", sans-serif; color: #ddd;
+    background: rgba(20,20,20,0.92); padding: 16px 22px; border-radius: 8px;
+  }
+  #help b { color: #fff; }
+  body.full #help { display: none; }
+  body.nocursor, body.nocursor * { cursor: none; }
+</style>
+</head>
+<body>
+<div id="stage"></div>
+<div id="label"></div>
+<div id="help">
+  <b>把这个窗口拖到 PVM 上，按 F 进入全屏</b>（再按 F 或 Esc 退出）<br>
+  1 全白　2 白 + 左侧黑条　3 白 + 右侧黑条　4 白 + 顶部黑带<br>
+  5 50% 灰　6 75% 彩条　7 灰阶　8 全黑　9 网格 + 圆<br>
+  R 纯红　G 纯绿　B 纯蓝　C 汇聚网格　P PLUGE + 灰阶块　　← → 切换
+</div>
+<script>
+const W = '#fff', K = '#000';
+const patterns = [
+  { name: '1 全白', parts: [[0, 0, 100, 100, W]] },
+  { name: '2 白 + 左侧黑条', parts: [[0, 0, 100, 100, W], [0, 0, 12, 100, K]] },
+  { name: '3 白 + 右侧黑条', parts: [[0, 0, 100, 100, W], [88, 0, 12, 100, K]] },
+  { name: '4 白 + 顶部黑带', parts: [[0, 0, 100, 100, W], [0, 0, 100, 15, K]] },
+  { name: '5 50% 灰', parts: [[0, 0, 100, 100, '#808080']] },
+  { name: '6 75% 彩条', parts: ['#bfbfbf', '#bfbf00', '#00bfbf', '#00bf00', '#bf00bf', '#bf0000', '#0000bf', '#000000']
+      .map((c, i) => [i * 12.5, 0, 12.5, 100, c]) },
+  { name: '7 灰阶', parts: Array.from({ length: 11 }, (_, i) => {
+      const v = Math.round(i * 25.5).toString(16).padStart(2, '0');
+      return [i * 100 / 11, 0, 100 / 11, 100, '#' + v + v + v];
+    }) },
+  { name: '8 全黑', parts: [[0, 0, 100, 100, K]] },
+  { name: '9 网格 + 圆', draw: drawGrid },
+  { name: 'R 纯红', parts: [[0, 0, 100, 100, '#ff0000']] },
+  { name: 'G 纯绿', parts: [[0, 0, 100, 100, '#00ff00']] },
+  { name: 'B 纯蓝', parts: [[0, 0, 100, 100, '#0000ff']] },
+  { name: 'C 汇聚网格 + 点阵', draw: drawConv },
+  // PLUGE-style: background at video black (16), bars 4% below (7) and above (25),
+  // and a 4-step gray block (235/180/125/70), laid out in proportion to the screen.
+  { name: 'P PLUGE + 灰阶块', parts: [
+      [0, 0, 100, 100, '#101010'],
+      [10, 10, 10, 80, '#070707'],
+      [30, 10, 10, 80, '#191919'],
+      [50, 10, 40, 20, '#ebebeb'],
+      [50, 30, 40, 20, '#b4b4b4'],
+      [50, 50, 40, 20, '#7d7d7d'],
+      [50, 70, 40, 20, '#464646'],
+    ] },
+];
+
+// Convergence pattern: 1-px white crosshatch (12 rows of square cells) with a 2x2 dot in each cell centre.
+function drawConv() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = window.innerWidth, h = window.innerHeight;
+  const c = document.createElement('canvas');
+  c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+  c.style.cssText = `left:0;top:0;width:${w}px;height:${h}px`;
+  const g = c.getContext('2d');
+  g.scale(dpr, dpr);
+  g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
+  g.fillStyle = '#fff';
+  const cell = h / 12, cx = w / 2;
+  const xs = [];
+  for (let x = cx % cell; x <= w; x += cell) xs.push(Math.min(Math.round(x), w - 1));
+  const ys = [];
+  for (let y = 0; y <= h + 0.5; y += cell) ys.push(Math.min(Math.round(y), h - 1));
+  xs.forEach(x => g.fillRect(x, 0, 1, h));
+  ys.forEach(y => g.fillRect(0, y, w, 1));
+  for (let i = 0; i + 1 < xs.length; i++)
+    for (let j = 0; j + 1 < ys.length; j++)
+      g.fillRect(Math.round((xs[i] + xs[i + 1]) / 2) - 1, Math.round((ys[j] + ys[j + 1]) / 2) - 1, 2, 2);
+  g.fillRect(0, 0, w, 1); g.fillRect(0, h - 1, w, 1); g.fillRect(0, 0, 1, h); g.fillRect(w - 1, 0, 1, h);
+  return [c];
+}
+
+// 12 rows of square cells (square in pixels), a centred circle and a 1-px border.
+function drawGrid() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = window.innerWidth, h = window.innerHeight;
+  const c = document.createElement('canvas');
+  c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+  c.style.cssText = `left:0;top:0;width:${w}px;height:${h}px`;
+  const g = c.getContext('2d');
+  g.scale(dpr, dpr);
+  g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
+  g.strokeStyle = '#fff'; g.lineWidth = 1;
+  const cell = h / 12, cx = w / 2, cy = h / 2;
+  g.beginPath();
+  for (let x = cx % cell; x <= w; x += cell) { g.moveTo(Math.round(x) + 0.5, 0); g.lineTo(Math.round(x) + 0.5, h); }
+  for (let y = 0; y <= h; y += cell) { const yy = Math.min(Math.round(y), h - 1) + 0.5; g.moveTo(0, yy); g.lineTo(w, yy); }
+  g.stroke();
+  g.lineWidth = 2;
+  g.beginPath(); g.arc(cx, cy, h * 0.45, 0, Math.PI * 2); g.stroke();
+  g.strokeRect(1, 1, w - 2, h - 2);
+  return [c];
+}
+const stage = document.getElementById('stage');
+const label = document.getElementById('label');
+let current = 0, labelTimer = null, cursorTimer = null;
+
+function show(i) {
+  current = (i + patterns.length) % patterns.length;
+  const pat = patterns[current];
+  stage.replaceChildren(...(pat.draw ? pat.draw() : pat.parts.map(([x, y, w, h, c]) => {
+    const d = document.createElement('div');
+    d.style.cssText = `left:${x}%;top:${y}%;width:${w}%;height:${h}%;background:${c}`;
+    return d;
+  })));
+  label.textContent = patterns[current].name;
+  label.style.opacity = 1;
+  clearTimeout(labelTimer);
+  labelTimer = setTimeout(() => { label.style.opacity = 0; }, 1200);
+}
+
+function toggleFull() {
+  const el = document.documentElement;
+  const isFull = document.fullscreenElement || document.webkitFullscreenElement;
+  if (isFull) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+  else (el.requestFullscreen || el.webkitRequestFullscreen).call(el);
+}
+
+function onFullChange() {
+  document.body.classList.toggle('full', !!(document.fullscreenElement || document.webkitFullscreenElement));
+}
+document.addEventListener('fullscreenchange', onFullChange);
+document.addEventListener('webkitfullscreenchange', onFullChange);
+
+document.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k.length === 1 && k >= '1' && k <= '9') show(Number(k) - 1);
+  else if (k === 'r') show(9);
+  else if (k === 'g') show(10);
+  else if (k === 'b') show(11);
+  else if (k === 'c') show(12);
+  else if (k === 'p') show(13);
+  else if (e.key === 'ArrowRight' || e.key === ' ') show(current + 1);
+  else if (e.key === 'ArrowLeft') show(current - 1);
+  else if (k === 'f') toggleFull();
+});
+document.addEventListener('dblclick', toggleFull);
+window.addEventListener('resize', () => { if (patterns[current].draw) show(current); });
+document.addEventListener('mousemove', () => {
+  document.body.classList.remove('nocursor');
+  clearTimeout(cursorTimer);
+  cursorTimer = setTimeout(() => document.body.classList.add('nocursor'), 1500);
+});
+
+show(0);
+</script>
+</body>
+</html>
