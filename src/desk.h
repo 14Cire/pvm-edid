@@ -8,7 +8,7 @@
 + (BOOL)available;                    // NO once macOS drops the private classes
 + (NSArray<NSValue *> *)sizes43;      // sizes on offer
 + (NSArray<NSValue *> *)sizes169;
-+ (BOOL)offers:(CGSize)size;
++ (BOOL)allows:(CGSize)size;          // any size up to the largest one on offer
 - (instancetype)initWithSize:(CGSize)size;
 - (BOOL)resize:(CGSize)size;          // in place: windows stay where they are
 @end

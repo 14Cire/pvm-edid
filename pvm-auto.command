@@ -1,6 +1,6 @@
 #!/bin/bash
-# 双击运行：打开 Non（菜单栏里的“侬”）。它会找到接 PVM 的 VGA 转接器，写入 EDID，
-# 切到上次用的信号，第一次是 960×720 扩展桌面。源码有改动时会先重新编译。
+# 双击运行：把 Non 编译好，装进“应用程序”，然后打开。
+# 平时直接打开 Non 就行；更新过这个文件夹里的源码之后，再双击一次。
 
 # 脚本被挪到别处（比如桌面）也能用。
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -13,11 +13,13 @@ if ! xcode-select -p >/dev/null 2>&1; then
     exit 1
 fi
 
-APP=build/Non.app
+APP=/Applications/Non.app
+[ -e "${APP}" ] || APP="${HOME}/Applications/Non.app"
 if [ ! -x "${APP}/Contents/MacOS/Non" ] ||
    [ -n "$(find src build.sh PVM-D14L5J_v3.bin -newer "${APP}/Contents/MacOS/Non" -print -quit)" ]; then
-    ./build.sh || { echo; echo "没有编译成功，原因见上面。"; exit 1; }
-    pkill -x Non && sleep 2      # 换上刚编译的
+    ./build.sh install || { echo; echo "没有装成，原因见上面。"; exit 1; }
+    APP=/Applications/Non.app
+    [ -e "${APP}" ] || APP="${HOME}/Applications/Non.app"
 fi
 
-open "${APP}" && echo && echo "好了，看菜单栏里的“侬”。这个窗口可以关掉。"
+open "${APP}" && echo && echo "好了。以后从“应用程序”里打开 Non，也可以把它拖到程序坞上。这个窗口可以关掉。"

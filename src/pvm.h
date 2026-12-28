@@ -30,6 +30,23 @@ void ForgetAdapters(void);
 // Not persistent: a restart or a replug undoes it.
 BOOL SetEDID(int target, NSData *edid);
 
+// What the output that carries our EDID reports now, nil if there is none.
+NSData *PVMEDID(void);
+
+// ---------------------------------------------------------------- line timing inside an EDID
+
+typedef struct { double clock, front, sync, back, active; } LineTiming;   // MHz, then microseconds
+LineTiming TimingOf(NSData *edid, int width, int lines);                  // clock 0: no such mode
+
+// The same EDID with the timing of all its modes of `lines` lines changed. The length of a line
+// stays, so the monitor still sees the same format. `later` moves the picture to the right of
+// the sync pulse, `sync` is the new width of the pulse; both in microseconds, sync 0 keeps it.
+// Out-of-range values are limited, see TimingLimits.
+NSData *Retime(NSData *edid, int lines, double later, double sync);
+
+typedef struct { double laterMin, laterMax, syncMin, syncMax; } Limits;
+Limits TimingLimits(LineTiming t);
+
 // ---------------------------------------------------------------- display modes, private CGS calls
 
 // Mode description layout from displayplacer (github.com/jakehilborn/displayplacer, src/Header.h,

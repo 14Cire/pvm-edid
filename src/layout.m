@@ -82,16 +82,20 @@ static CGRect PlaceDesk(const CGRect *others, int n, CGRect home, CGSize s) {
     return Beside(all, Right, CGRectGetMinY(all), s);
 }
 
+// Better above or to the left of the desktop (all[0]) than below and to the right of it, where a
+// capture that is still set to a larger size would show it.
 static CGRect ParkPVM(const CGRect *all, int n, CGSize s) {
-    for (int i = 0; i < n; i++) {
-        CGFloat x0 = CGRectGetMinX(all[i]) - s.width, x1 = CGRectGetMaxX(all[i]);
-        CGFloat y0 = CGRectGetMinY(all[i]) - s.height, y1 = CGRectGetMaxY(all[i]);
-        CGPoint corners[4] = {{x1, y1}, {x0, y1}, {x1, y0}, {x0, y0}};
-        for (int k = 0; k < 4; k++) {
-            CGRect c = {corners[k], s};
-            BOOL ok = IsFree(c, all, n);
-            for (int j = 0; ok && j < n; j++) ok = SharedBorder(c, all[j]) == 0;
-            if (ok) return c;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < n; i++) {
+            CGFloat x0 = CGRectGetMinX(all[i]) - s.width, x1 = CGRectGetMaxX(all[i]);
+            CGFloat y0 = CGRectGetMinY(all[i]) - s.height, y1 = CGRectGetMaxY(all[i]);
+            CGPoint corners[4] = {{x1, y0}, {x0, y0}, {x0, y1}, {x1, y1}};
+            for (int k = 0; k < 4; k++) {
+                CGRect c = {corners[k], s};
+                BOOL ok = IsFree(c, all, n) && (pass || CGRectGetMaxX(c) <= CGRectGetMinX(all[0]) || CGRectGetMaxY(c) <= CGRectGetMinY(all[0]));
+                for (int j = 0; ok && j < n; j++) ok = SharedBorder(c, all[j]) == 0;
+                if (ok) return c;
+            }
         }
     }
     for (int i = 0; i < n; i++) {

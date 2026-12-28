@@ -57,15 +57,17 @@ static NSImage *Glyph(void) {
 typedef enum { Working, Ready, Stopped } Phase;
 
 @interface App : NSObject <NSApplicationDelegate, NSMenuDelegate>
-- (void)displaysChanged;
+- (void)displaysChanged:(CGDisplayChangeSummaryFlags)flags;
 @end
 
 static void DisplaysChanged(CGDirectDisplayID d, CGDisplayChangeSummaryFlags flags, void *ctx) {
-    if (!(flags & kCGDisplayBeginConfigurationFlag)) [(__bridge App *)ctx displaysChanged];
+    if (!(flags & kCGDisplayBeginConfigurationFlag)) [(__bridge App *)ctx displaysChanged:flags];
 }
 
 @implementation App {
     NSStatusItem *_item;
+    NSMenu *_menu;                // the same commands in the menu bar on the left
+    dispatch_source_t _killed;
     NSUserDefaults *_store;
     NSData *_edid;
 
@@ -76,26 +78,36 @@ static void DisplaysChanged(CGDirectDisplayID d, CGDisplayChangeSummaryFlags fla
     BOOL _asleep;                 // displays are off: whatever is missing will be back
 
     double _attachUntil;          // EDID written, PVM expected by then; 0 = not waiting
+    double _wroteAt;
     int _attachIndex;
     NSString *_newAdapter;        // to remember once it works
     int _writes;                  // EDIDs written since things last worked
     BOOL _rewrote;
+    BOOL _wentAway;               // some display disconnected since the last EDID was written
     double _lostAt;
+
+    NSData *_active;              // the EDID in use, as far as we can tell
+    BOOL _blind;                  // the output does not report the timing we wrote: do not compare
+    int _trial;                   // family whose new timing the user has not approved yet, 0 = none
+    double _trialLater, _trialSync;
+    int _question;                // seconds left to approve it
 
     int _tries, _steady, _placeTries, _reverts, _breaks;
     double _readyAt, _brokeAt;
     NSArray<NSNumber *> *_known;  // displays that were online when we settled
 
     Desk *_desk;
+    BOOL _deskChanged;            // new or resized since the last display configuration
+    BOOL _remade;
     double _deskUntil;
     CGRect _home;                 // the PVM's place when there is no virtual desktop
     Overlay *_overlay;
     CGDirectDisplayID _shownDesk;
     CGSize _shownSize;
-    LineMask *_mask;
+    Mask *_mask;
     PointerGuard *_guard;
-    AdjustPanel *_panel;
-    PatternWindow *_pattern;
+    MainWindow *_page;
+    NSString *_pattern;           // key of the test pattern on the PVM, nil = none
 }
 
 // ---------------------------------------------------------------- settings
@@ -103,15 +115,22 @@ static void DisplaysChanged(CGDirectDisplayID d, CGDisplayChangeSummaryFlags fla
 - (int)family { return [_store integerForKey:@"family"] == 480 ? 480 : 720; }
 - (NSString *)key:(NSString *)name { return [NSString stringWithFormat:@"%@.%d", name, self.family]; }
 
-- (CGSize)wantedDesk {
+// The virtual desktop picked in the menu, zero for none.
+- (CGSize)wantedBase {
     CGSize s = ParseSize([_store stringForKey:[self key:@"desk"]]);
-    return [Desk offers:s] ? s : CGSizeZero;
+    return [Desk allows:s] ? s : CGSizeZero;
+}
+
+// What is left of it where the tube shows it.
+- (CGSize)wantedDesk {
+    CGSize base = self.wantedBase, s = base.width > 0 ? VisibleSize(base, self.aspect, self.adjust) : base;
+    return [Desk allows:s] ? s : base;
 }
 
 - (BOOL)automaticSignal { return self.family == 480 && ![Signals(480) containsObject:[_store stringForKey:@"signal.480"] ?: @""]; }
 
 - (CGSize)wantedSignal {
-    if (self.automaticSignal) return BestSignal480(self.wantedDesk);
+    if (self.automaticSignal) return BestSignal480(self.wantedBase);
     NSString *s = [_store stringForKey:[self key:@"signal"]];
     return ParseSize([Signals(self.family) containsObject:s ?: @""] ? s : @"960x720");
 }
@@ -124,6 +143,17 @@ static void DisplaysChanged(CGDirectDisplayID d, CGDisplayChangeSummaryFlags fla
 
 - (BOOL)mayCapture { return CGPreflightScreenCaptureAccess(); }
 
+// The EDID file with the line timing set by the user.
+- (NSData *)wantedEDID {
+    NSData *d = _edid;
+    for (NSNumber *f in @[@480, @720]) {
+        BOOL trial = _trial == f.intValue;
+        d = Retime(d, f.intValue, trial ? _trialLater : [_store doubleForKey:[NSString stringWithFormat:@"later.%@", f]],
+                   trial ? _trialSync : [_store doubleForKey:[NSString stringWithFormat:@"sync.%@", f]]);
+    }
+    return d;
+}
+
 // ---------------------------------------------------------------- start and stop
 
 // Two of us would fight over the PVM. The one just opened wins, it may be a newer build.
@@ -133,10 +163,16 @@ static void ReplaceOtherInstances(void) {
     for (NSRunningApplication *a in [NSRunningApplication runningApplicationsWithBundleIdentifier:me]) {
         if (a.processIdentifier == getpid()) continue;
         [a terminate];
-        for (int i = 0; i < 30 && !a.terminated; i++) Pause(0.1);
+        for (int i = 0; i < 50 && !a.terminated; i++) Pause(0.1);
         if (!a.terminated) [a forceTerminate];
         Pause(1);
     }
+}
+
+// Opened by “登录时打开”: stay out of the way.
+static BOOL OpenedAtLogin(void) {
+    NSAppleEventDescriptor *e = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+    return e.eventID == kAEOpenApplication && [e paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
@@ -144,7 +180,7 @@ static void ReplaceOtherInstances(void) {
     _store = NSUserDefaults.standardUserDefaults;
     [_store registerDefaults:@{@"family": @720, @"signal.720": @"960x720", @"signal.480": @"auto",
                                @"desk.720": @"direct", @"desk.480": @"640x480", @"autoConnect": @YES}];
-    _mask = [LineMask new];
+    _mask = [Mask new];
     _guard = [PointerGuard new];
 
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
@@ -152,9 +188,10 @@ static void ReplaceOtherInstances(void) {
     _item.menu = [NSMenu new];
     _item.menu.delegate = self;
     _item.menu.autoenablesItems = NO;
+    [self buildMenuBar];
 
-    _edid = LoadEDID([NSBundle.mainBundle pathForResource:@"PVM-D14L5J_v3" ofType:@"bin"]);
-    if (!_edid || !LoadCGS()) { [self stop:@"程序文件不完整，或者这个版本的 macOS 换了接口"]; return; }
+    _edid = LoadCGS() ? LoadEDID([NSBundle.mainBundle pathForResource:@"PVM-D14L5J_v3" ofType:@"bin"]) : nil;
+    if (!_edid) { [self stop:@"程序文件不完整，或者这个版本的 macOS 换了接口"]; return; }
 
     CGDisplayRegisterReconfigurationCallback(DisplaysChanged, (__bridge void *)self);
     NSNotificationCenter *c = NSWorkspace.sharedWorkspace.notificationCenter;
@@ -162,14 +199,20 @@ static void ReplaceOtherInstances(void) {
     [c addObserver:self selector:@selector(woke) name:NSWorkspaceScreensDidWakeNotification object:nil];
     [c addObserver:self selector:@selector(slept) name:NSWorkspaceScreensDidSleepNotification object:nil];
     [c addObserver:self selector:@selector(slept) name:NSWorkspaceWillSleepNotification object:nil];
+    signal(SIGTERM, SIG_IGN);     // quit properly, whoever asks
+    _killed = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(_killed, ^{ [NSApp terminate:nil]; });
+    dispatch_resume(_killed);
     [self begin];
+    if (!OpenedAtLogin()) [self showPage:nil];
     // A rebuilt app counts as a new one for macOS and has to be let in again.
-    if (self.wantedDesk.width > 0 && !self.mayCapture) [self performSelector:@selector(askCapture:) withObject:nil afterDelay:1];
+    if (self.wantedBase.width > 0 && !self.mayCapture) [self performSelector:@selector(askCapture:) withObject:nil afterDelay:1];
 }
 
 // Keep the virtual desktop through sleep, or every window on it would move to another screen.
 - (void)slept {
     _asleep = YES;
+    _pattern = nil;               // not something to leave on a tube
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(begin) object:nil];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(step) object:nil];
 }
@@ -182,8 +225,33 @@ static void ReplaceOtherInstances(void) {
     [self performSelector:@selector(begin) withObject:nil afterDelay:2.5];
 }
 
-// Opening the app again is how pvm-auto was used: connect.
-- (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)v { [self connect:nil]; return NO; }
+- (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)a { return YES; }
+
+// A click on the icon in the Dock.
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)v {
+    if (_phase == Stopped) [self begin];     // perhaps it is there by now
+    [self showPage:nil];
+    return NO;
+}
+
+// A squeezed 480-line desktop is no use without the overlay, so leave the PVM on 960×720.
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    BOOL squeezed = self.family == 480 && _phase != Stopped;
+    _phase = Working;
+    [self takeDown];
+    CGDirectDisplayID pvm = PVMOnline();
+    if (squeezed && pvm) {
+        Pause(1.2);
+        int mode = FindMode(pvm, 960, 720);
+        CGDisplayConfigRef cfg;
+        if (mode >= 0 && CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
+            ConfigureMode(cfg, pvm, mode);
+            CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently);
+        }
+    }
+    return NSTerminateNow;
+}
 
 - (void)soon:(double)delay {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(step) object:nil];
@@ -191,12 +259,12 @@ static void ReplaceOtherInstances(void) {
 }
 
 - (void)begin {
-    if (_asleep) return;
+    if (_asleep || !_edid) return;
     _phase = Working;
     _problem = nil;
     _tries = _steady = _placeTries = 0;
-    _rewrote = NO;
-    [self refreshButton];
+    _rewrote = _remade = NO;
+    [self refresh];
     [self soon:0.1];
 }
 
@@ -205,17 +273,23 @@ static void ReplaceOtherInstances(void) {
     _phase = Stopped;
     _problem = why;
     _asked = NO;
+    _attachUntil = 0;
     NSLog(@"stopped: %@", why);
-    [self refreshButton];
+    if (_pattern) [self patternNamed:_pattern];   // it can do without the rest
+    [self refresh];
+    if (_trial) [self endTrial:NO];               // never leave the PVM on a timing nobody has seen working
 }
 
-- (void)refreshButton {
+- (NSString *)status { return _problem ?: _phase == Working ? @"正在切换……" : self.summary; }
+
+- (void)refresh {
     _item.button.appearsDisabled = _phase != Ready;
-    _item.button.toolTip = _problem ?: (_phase == Working ? @"正在切换……" : self.summary);
+    _item.button.toolTip = self.status;
+    [self refreshPage];
+    [_page refreshMenus];
 }
 
 - (void)takeDown {
-    [_pattern close];
     [_overlay close];
     [_mask close];
     [_guard stop];
@@ -230,11 +304,26 @@ static void ReplaceOtherInstances(void) {
 - (void)step {
     CGDirectDisplayID pvm = PVMOnline();
     if (!pvm) { [self stepWithoutPVM]; return; }
-    _lostAt = _attachUntil = 0;
+    if (_attachUntil > 0 && !_wentAway) {        // a new EDID makes the display reconnect
+        if (Now() - _wroteAt < 3) { [self soon:0.5]; return; }
+        NSLog(@"the output did not react to the new EDID, taking the old one away first");
+        _wentAway = YES;                         // once is enough
+        SetEDID(_attachIndex, nil);
+        Pause(2);
+        SetEDID(_attachIndex, self.wantedEDID);
+        _attachUntil = Now() + 20;
+        [self soon:3];
+        return;
+    }
+    _lostAt = 0;
     _asked = NO;
     if (_newAdapter) { RememberAdapter(_newAdapter); _newAdapter = nil; }
 
     CGSize signal = self.wantedSignal, size = self.wantedDesk;
+    if (![self timingFits:signal]) {
+        if (_rewrote) _blind = YES;
+        else if ([self rewriteEDID]) return;
+    }
     if (size.width > 0 && !self.mayCapture) {    // a desktop nobody could see: change nothing
         [self takeDown];
         [self stop:@"LoDPI 桌面要先给“录屏”权限"];
@@ -253,12 +342,15 @@ static void ReplaceOtherInstances(void) {
         _home = CGDisplayBounds(pvm);
         _desk = [[Desk alloc] initWithSize:size];
         if (!_desk) { [self stop:@"这个版本的 macOS 建不了虚拟屏"]; return; }
+        _deskChanged = YES;
         _deskUntil = Now() + 10;
         [self soon:0.8];
         return;
     }
     if (size.width > 0 && !CGSizeEqualToSize(_desk.size, size)) {
+        [_overlay stop];                        // or it would show whatever lies around the new size
         if (![_desk resize:size]) { [self stop:[NSString stringWithFormat:@"macOS 不接受 %@ 的虚拟屏", Text(size)]]; return; }
+        _deskChanged = YES;
         [self soon:0.8];
         return;
     }
@@ -273,24 +365,22 @@ static void ReplaceOtherInstances(void) {
         [self soon:0.4];
         return;
     }
-    if (_desk && !CGSizeEqualToSize(CGDisplayBounds(desk).size, size)) {
-        if (_tries++ >= 5) { [self takeDown]; [self stop:[NSString stringWithFormat:@"macOS 不让虚拟屏停在 %@", Text(size)]]; return; }
-        [_desk resize:size];
-        [self soon:1];
+    // macOS remembers a mode for each screen. Given a new size it may bring back an older one, such
+    // as 800×600, inside of it: the desktop then fills only part of the screen, and the PVM's own
+    // desktop shows up in the corner. So choose the mode, too, and have that remembered.
+    int deskMode = _desk ? FindMode(desk, (uint32_t)size.width, (uint32_t)size.height) : -1;
+    if (_desk && deskMode < 0) {
+        if (_tries++ >= 5) { [self takeDown]; [self stop:[NSString stringWithFormat:@"macOS 不让虚拟屏用 %@", Text(size)]]; return; }
+        if (_tries > 2) [_desk resize:size];
+        [self soon:0.8];
         return;
     }
+    BOOL deskOK = !_desk || (CurrentMode(desk) == deskMode && CGSizeEqualToSize(CGDisplayBounds(desk).size, size));
 
     // Signal, mirroring and places, changed together.
     int mode = FindMode(pvm, (uint32_t)signal.width, (uint32_t)signal.height);
     if (mode < 0) {
-        int i = _rewrote || _writes++ >= 3 ? 0 : FindAdapterIndex(nil);
-        _rewrote = YES;
-        if (i > 0 && SetEDID(i, _edid)) {           // an older EDID was active
-            _attachIndex = i;
-            _attachUntil = Now() + 20;
-            [self soon:3];
-            return;
-        }
+        if ([self rewriteEDID]) return;             // an older one was active
         [self stop:[NSString stringWithFormat:@"侬的模式列表里没有 %@", Text(signal)]];
         return;
     }
@@ -299,21 +389,37 @@ static void ReplaceOtherInstances(void) {
     BOOL mirrored = CGDisplayIsInMirrorSet(pvm) || (_desk && CGDisplayIsInMirrorSet(desk));
     BOOL placed = !_desk || _placeTries >= 2 ||     // macOS may insist on its own idea; the pointer guard copes
                   (CGPointEqualToPoint(CGDisplayBounds(desk).origin, plan.desk) && CGPointEqualToPoint(CGDisplayBounds(pvm).origin, plan.pvm));
-    if (modeOK && !mirrored && placed) {
+    if (modeOK && deskOK && !_deskChanged && !mirrored && placed) {
+        if (_desk && !_remade && Overlaps(CGDisplayBounds(desk), CGDisplayBounds(pvm))) {
+            NSLog(@"the displays overlap, making a new desktop");
+            _remade = YES;
+            [self takeDown];
+            [self soon:1.2];
+            return;
+        }
         if (![self present:pvm]) return;
         if (++_steady < 3) { [self soon:0.8]; return; }   // macOS sometimes snaps back
         _phase = Ready;
         _problem = nil;
         _writes = 0;
+        _attachUntil = 0;
         _readyAt = Now();
         _known = [OnlineDisplays() sortedArrayUsingSelector:@selector(compare:)];
-        NSLog(@"ready: %@", self.summary);
-        [self refreshButton];
+        NSData *now = _blind ? nil : PVMEDID();
+        LineTiming t = TimingOf(now, (int)signal.width, (int)signal.height);
+        _active = t.clock > 0 ? now : self.wantedEDID;
+        if (t.clock == 0) t = TimingOf(_active, (int)signal.width, (int)signal.height);
+        NSLog(@"ready: %@; front porch %.2f, sync %.2f, back porch %.2f µs%s", self.summary, t.front, t.sync, t.back, _active == now ? "" : " (assumed)");
+        if (_trial && !_question) {
+            _question = 16;
+            [self countDown];
+        }
+        [self refresh];
         return;
     }
     _steady = 0;
     if (_tries++ >= 5) { [self stop:@"macOS 一直把设置改回去，没能切过去"]; return; }
-    if (modeOK && !mirrored) _placeTries++;
+    if (modeOK && deskOK && !_deskChanged && !mirrored) _placeTries++;
 
     CGDisplayConfigRef cfg;
     if (CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess) { [self soon:1]; return; }
@@ -321,10 +427,12 @@ static void ReplaceOtherInstances(void) {
     if (_desk) Unmirror(cfg, desk);
     if (!modeOK) ConfigureMode(cfg, pvm, mode);
     if (_desk) {
+        if (!deskOK) ConfigureMode(cfg, desk, deskMode);
         CGConfigureDisplayOrigin(cfg, desk, (int32_t)plan.desk.x, (int32_t)plan.desk.y);
         CGConfigureDisplayOrigin(cfg, pvm, (int32_t)plan.pvm.x, (int32_t)plan.pvm.y);
     }
     CGError err = CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently);
+    _deskChanged = NO;
     if (_desk) NSLog(@"signal %@ (mode %d), desk %@ at %g,%g, pvm at %g,%g: CGError %d", Text(signal), mode, Text(size),
                      plan.desk.x, plan.desk.y, plan.pvm.x, plan.pvm.y, err);
     else NSLog(@"signal %@ (mode %d): CGError %d", Text(signal), mode, err);
@@ -344,15 +452,19 @@ static void ReplaceOtherInstances(void) {
 
 - (void)stepWithoutPVM {
     double now = Now();
-    if (_desk || _overlay.running) {   // a display that is only switching modes comes straight back
+    _wentAway = YES;
+    [self parkWindows];
+    if (now < _attachUntil) { [self soon:0.5]; return; }   // keep the desktop, its windows would scatter
+    if (_attachUntil == 0 && (_desk || _overlay.running)) {
         if (_lostAt == 0) _lostAt = now;
-        if (now - _lostAt < 4) { [self soon:0.5]; return; }
+        if (now - _lostAt < 4) { [self soon:0.5]; return; }   // one that only switches modes comes straight back
     }
     [self takeDown];
+    if (!_trial) _pattern = nil;
     if (_attachUntil > 0) {
-        if (now < _attachUntil) { [self soon:0.7]; return; }
         _attachUntil = 0;
         _newAdapter = nil;
+        if (_trial) { [self endTrial:NO]; return; }
         SetEDID(_attachIndex, nil);
         [self stop:@"写入 EDID 后 20 秒内侬没有出现，已还原那一路"];
         return;
@@ -369,46 +481,146 @@ static void ReplaceOtherInstances(void) {
 - (void)attach:(int)index {
     _attachIndex = index;
     _writes++;
-    if (!SetEDID(index, _edid)) { [self stop:@"EDID 写不进去，拔插一次转接器再试"]; return; }
+    if (!SetEDID(index, self.wantedEDID)) { [self stop:@"EDID 写不进去，拔插一次转接器再试"]; return; }
+    _wentAway = YES;              // it was not there to begin with
     _attachUntil = Now() + 20;
     [self soon:1];
 }
 
+// Writes ours over what the PVM has now. It goes away for a moment. NO if that was tried already.
+- (BOOL)rewriteEDID {
+    int i = _rewrote || _writes++ >= 3 ? 0 : FindAdapterIndex(nil);
+    _rewrote = YES;
+    if (i <= 0) return NO;
+    [self parkWindows];
+    _wentAway = NO;
+    if (!SetEDID(i, self.wantedEDID)) return NO;
+    _attachIndex = i;
+    _wroteAt = Now();
+    _attachUntil = _wroteAt + 20;
+    [self soon:1];
+    return YES;
+}
+
+// ---------------------------------------------------------------- line timing
+
+- (BOOL)timingFits:(CGSize)signal {
+    if (_blind) return YES;
+    LineTiming is = TimingOf(PVMEDID(), (int)signal.width, (int)signal.height), want = TimingOf(self.wantedEDID, (int)signal.width, (int)signal.height);
+    return is.clock == 0 || (is.front == want.front && is.sync == want.sync);
+}
+
+// Nobody can tell in advance whether the PVM locks to a new timing, so it has to be approved.
+- (void)tryLater:(double)later sync:(double)sync {
+    if (_phase != Ready || _trial) return;
+    _blind = NO;
+    _writes = 0;
+    if (later == 0 && sync == 0) {               // as in the file: known to work
+        [_store removeObjectForKey:[self key:@"later"]];
+        [_store removeObjectForKey:[self key:@"sync"]];
+    } else {
+        _trial = self.family;
+        _trialLater = later;
+        _trialSync = sync;
+    }
+    [self begin];
+}
+
+- (void)countDown {
+    if (!_trial || !_question) return;
+    if (--_question == 0) { [self endTrial:NO]; return; }
+    [self performSelector:@selector(countDown) withObject:nil afterDelay:1 inModes:@[NSRunLoopCommonModes]];
+    [self refreshPage];
+}
+
+- (void)endTrial:(BOOL)keep {
+    if (!_trial) return;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(countDown) object:nil];
+    if (keep) {
+        [_store setDouble:_trialLater forKey:[NSString stringWithFormat:@"later.%d", _trial]];
+        [_store setDouble:_trialSync forKey:[NSString stringWithFormat:@"sync.%d", _trial]];
+    }
+    NSLog(@"new timing %s", keep ? "kept" : "undone");
+    _trial = _question = 0;
+    if (keep) { [self refreshPage]; return; }
+    _blind = NO;
+    _writes = 0;
+    _asked = ![_store boolForKey:@"autoConnect"];   // or nothing would bring it back
+    [self begin];
+}
+
 // ---------------------------------------------------------------- the picture
+
+// Straight through, macOS draws the PVM's picture and only what can be laid over it counts.
+- (Adjust)effective {
+    Adjust a = self.adjust, b = kNeutral;
+    if (_desk) return a;
+    b.left = a.left;
+    b.right = a.right;
+    b.look = a.look;
+    b.dark = a.dark;
+    return b;
+}
 
 // Settings only: cheap enough for every move of a slider.
 - (void)redraw:(CGDirectDisplayID)pvm {
-    Adjust a = self.adjust;
-    CGSize signal = self.wantedSignal;
-    if (_desk) [_overlay setUniforms:MakeUniforms(a, signal, _desk.size, self.aspect)];
-    else [_mask cover:pvm perRow:LinesPerRow((int)signal.height, a.look) dark:a.dark];
-    ApplyTransfer(pvm, a);
+    Adjust a = self.effective;
+    CGSize signal = CGDisplayBounds(pvm).size;
+    CGSize base = self.wantedBase;
+    if (_desk && base.width > 0) [_overlay setUniforms:MakeUniforms(a, signal, base, self.aspect)];
+    if (_pattern) [self drawPattern:signal adjust:a];
+    else [_overlay setStill:NULL uniforms:(Uniforms){0}];
+    if (_desk || _pattern) [_mask close];
+    else [_mask cover:pvm perRow:LinesPerRow((int)signal.height, a.look) adjust:a];
+    ApplyTransfer(pvm, self.adjust);
+}
+
+// A test pattern goes out in place of the desktop, through the same shader and settings.
+- (void)drawPattern:(CGSize)signal adjust:(Adjust)a {
+    if (PatternIsClamp(_pattern)) a = kNeutral;
+    CGSize full = {2 * round(signal.height * self.aspect / 2), signal.height};
+    PatternSpace s = {.size = VisibleSize(full, self.aspect, a), .visW = a.visW, .visH = a.visH, .desk = _desk ? self.wantedDesk : CGSizeZero};
+    s.lineTime = TimingOf(_edid, (int)signal.width, (int)signal.height).active;
+    Uniforms u = MakeUniforms(a, signal, full, self.aspect);
+    if (PatternIsFrame(_pattern)) u.outside = 0.6f;
+    CVPixelBufferRef picture = CreatePattern(_pattern, s);
+    if (!picture) return;
+    [_overlay setStill:picture uniforms:u];
+    CVPixelBufferRelease(picture);
 }
 
 - (BOOL)present:(CGDirectDisplayID)pvm {
-    if (_desk) {
-        [_mask close];
+    if (_desk || _pattern) {
         if (!_overlay) {
             NSString *why = nil;
             _overlay = [[Overlay alloc] initWithError:&why];
-            if (!_overlay) { [self takeDown]; [self stop:why ?: @"显卡初始化失败"]; return NO; }
+            if (!_overlay) { _pattern = nil; [self takeDown]; [self stop:why ?: @"显卡初始化失败"]; return NO; }
             __weak App *me = self;
             _overlay.failed = ^(NSString *reason) { [me overlayFailed:reason]; };
         }
         [_overlay cover:pvm];
-        [self redraw:pvm];
-        if (!_overlay.running || _shownDesk != _desk.displayID || !CGSizeEqualToSize(_shownSize, _desk.size)) {
-            _shownDesk = _desk.displayID;
-            _shownSize = _desk.size;
-            [_overlay show:_shownDesk size:_shownSize];
-        }
-        [_guard keepOut:pvm toward:_desk.displayID];
     } else {
         [_overlay close];
-        [_guard stop];
-        [self redraw:pvm];
     }
+    [self redraw:pvm];
+    if (!_desk) {
+        [_overlay stop];
+        [_guard stop];
+        return YES;
+    }
+    if (!_overlay.running || _shownDesk != _desk.displayID || !CGSizeEqualToSize(_shownSize, _desk.size)) {
+        _shownDesk = _desk.displayID;
+        _shownSize = _desk.size;
+        [_overlay show:_shownDesk size:_shownSize];
+    }
+    [_guard keepOut:pvm toward:_desk.displayID];
     return YES;
+}
+
+// Without their display macOS would move them to another one.
+- (void)parkWindows {
+    [_overlay park];
+    [_mask close];
 }
 
 - (void)overlayFailed:(NSString *)why {
@@ -425,15 +637,36 @@ static void ReplaceOtherInstances(void) {
     [self performSelector:@selector(begin) withObject:nil afterDelay:1.5];
 }
 
-- (void)changed:(Adjust)a {      // from the panel, many times a second
+- (void)changed:(Adjust)a {      // from the page, many times a second
     [self setAdjust:a];
     CGDirectDisplayID pvm = PVMOnline();
-    if (pvm && _phase != Stopped) [self redraw:pvm];
+    if (pvm && (_phase != Stopped || _pattern)) [self redraw:pvm];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fitDesk) object:nil];
+    [self performSelector:@selector(fitDesk) withObject:nil afterDelay:0.7 inModes:@[NSRunLoopCommonModes]];
+    [self refreshPage];
+}
+
+// The picture follows a slider at once. The desktop itself is cut when the slider rests, and
+// not under a test pattern: every new size makes macOS rearrange the windows.
+- (void)fitDesk {
+    if (_desk && !_pattern && _phase == Ready && !CGSizeEqualToSize(_desk.size, self.wantedDesk)) [self begin];
+}
+
+- (void)patternNamed:(NSString *)key {
+    _pattern = key;
+    CGDirectDisplayID pvm = PVMOnline();
+    if (!pvm) _pattern = nil;
+    else if (key || _phase != Stopped) [self present:pvm];
+    else [_overlay close];
+    [self fitDesk];
+    [self refreshPage];
 }
 
 // ---------------------------------------------------------------- when displays change by themselves
 
-- (void)displaysChanged {
+- (void)displaysChanged:(CGDisplayChangeSummaryFlags)flags {
+    if (flags & (kCGDisplayRemoveFlag | kCGDisplayAddFlag)) _wentAway = YES;
+    if (!PVMOnline()) [self parkWindows];
     if (_phase == Working || _asleep) return;    // step is looking anyway, or will be
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(checkDisplays) object:nil];
     [self performSelector:@selector(checkDisplays) withObject:nil afterDelay:1 inModes:@[NSRunLoopCommonModes]];
@@ -496,102 +729,116 @@ static void ReplaceOtherInstances(void) {
     return m;
 }
 
+static NSMenu *AddMenu(NSMenu *bar, NSString *title) {
+    NSMenuItem *i = [bar addItemWithTitle:title action:NULL keyEquivalent:@""];
+    return i.submenu = [[NSMenu alloc] initWithTitle:title];
+}
+
+- (void)buildMenuBar {
+    NSMenu *bar = [NSMenu new], *m = AddMenu(bar, @"Non");
+    [m addItemWithTitle:@"关于 Non" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    [m addItem:NSMenuItem.separatorItem];
+    [m addItemWithTitle:@"隐藏 Non" action:@selector(hide:) keyEquivalent:@"h"];
+    [m addItemWithTitle:@"退出 Non" action:@selector(terminate:) keyEquivalent:@"q"];
+    _menu = AddMenu(bar, @"侬");
+    _menu.autoenablesItems = NO;
+    _menu.delegate = self;
+    m = AddMenu(bar, @"编辑");
+    [m addItemWithTitle:@"剪切" action:@selector(cut:) keyEquivalent:@"x"];
+    [m addItemWithTitle:@"拷贝" action:@selector(copy:) keyEquivalent:@"c"];
+    [m addItemWithTitle:@"粘贴" action:@selector(paste:) keyEquivalent:@"v"];
+    [m addItemWithTitle:@"全选" action:@selector(selectAll:) keyEquivalent:@"a"];
+    m = AddMenu(bar, @"窗口");
+    [m addItemWithTitle:@"主窗口" action:@selector(showPage:) keyEquivalent:@"0"].target = self;
+    [m addItemWithTitle:@"最小化" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [m addItemWithTitle:@"关闭" action:@selector(performClose:) keyEquivalent:@"w"];
+    NSApp.windowsMenu = m;
+    NSApp.mainMenu = bar;
+}
+
+// The choices, for a submenu here or a pop-up button in the window.
+- (void)fill:(NSMenu *)m with:(int)which {
+    int family = self.family;
+    CGSize desk = self.wantedBase;
+    if (which == SignalMenu) {
+        NSString *signal = Key(self.wantedSignal);
+        NSArray *rows = [Signals(720) arrayByAddingObjectsFromArray:@[@"", @"auto"]];
+        for (NSString *s in [rows arrayByAddingObjectsFromArray:Signals(480)]) {
+            if (!s.length) { [m addItem:NSMenuItem.separatorItem]; continue; }
+            BOOL automatic = [s isEqual:@"auto"], small = automatic || [Signals(480) containsObject:s];
+            NSMenuItem *i = [self add:automatic ? @"480p 自动" : [NSString stringWithFormat:@"%dp %@", small ? 480 : 720, Text(ParseSize(s))] to:m action:@selector(pickSignal:)];
+            i.representedObject = s;
+            i.state = automatic ? self.automaticSignal : family == (small ? 480 : 720) && !self.automaticSignal && [signal isEqual:s];
+        }
+    } else if (which == DeskMenu) {
+        NSMenuItem *direct = [self add:family == 480 ? @"直通（画面会被压扁）" : @"直通" to:m action:@selector(pickDesk:)];
+        direct.representedObject = @"direct";
+        direct.state = desk.width == 0;
+        NSArray<NSArray<NSValue *> *> *groups = @[Desk.sizes43, Desk.sizes169];
+        for (int g = 0; g < 2; g++) {
+            [m addItem:NSMenuItem.separatorItem];
+            [self add:g ? @"LoDPI 16:9" : @"LoDPI 4:3" to:m action:NULL];
+            for (NSValue *v in groups[g]) {
+                CGSize s = v.sizeValue;
+                NSString *note = s.height == family ? @" 一行对一行" : s.height == 2 * family ? @" 两行合一行" : @"";
+                NSMenuItem *i = [self add:[Text(s) stringByAppendingString:note] to:m action:@selector(pickDesk:)];
+                i.representedObject = Key(s);
+                i.state = CGSizeEqualToSize(s, desk);
+            }
+        }
+    } else if (which == ShapeMenu) {
+        for (int wide = 0; wide < 2; wide++) {
+            NSMenuItem *i = [self add:wide ? @"16:9" : @"4:3" to:m action:@selector(pickShape:)];
+            i.tag = wide;
+            i.state = wide == (self.aspect > 1.5);
+        }
+    } else if (which == LookMenu) {
+        for (NSNumber *n in @[@0, @240, @360]) {
+            BOOL fits = n.intValue == 0 || LinesPerRow((int)self.wantedSignal.height, n.intValue) > 0;
+            NSMenuItem *i = [self add:n.intValue ? [NSString stringWithFormat:@"%@ 线", n] : @"关" to:m action:fits ? @selector(pickLook:) : NULL];
+            i.tag = n.intValue;
+            i.state = self.adjust.look == n.intValue;
+        }
+    } else if (which == PresetMenu) {
+        NSArray *names = [[_store dictionaryForKey:@"presets"].allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+        [self add:@"原样" to:m action:@selector(usePreset:)];
+        for (NSString *name in names) [self add:name to:m action:@selector(usePreset:)].representedObject = name;
+        [m addItem:NSMenuItem.separatorItem];
+        [self add:@"把现在的调节存为预设……" to:m action:@selector(savePreset:)];
+        if (names.count) {
+            NSMenu *del = [self submenu:@"删除预设" in:m];
+            for (NSString *name in names) [self add:name to:del action:@selector(deletePreset:)].representedObject = name;
+        }
+    }
+}
+
 - (void)menuNeedsUpdate:(NSMenu *)menu {
-    if (menu != _item.menu) return;
     [menu removeAllItems];
     CGDirectDisplayID pvm = PVMOnline();
-    int family = self.family;
-    CGSize desk = self.wantedDesk;
-
-    [self add:_problem ?: (_phase == Working ? @"正在切换……" : self.summary) to:menu action:NULL];
-    if (desk.width > 0 && !self.mayCapture) [self add:@"打开“录屏”权限……" to:menu action:@selector(askCapture:)];
+    [self add:self.status to:menu action:NULL];
+    if (self.wantedBase.width > 0 && !self.mayCapture) [self add:@"打开“录屏”权限……" to:menu action:@selector(askCapture:)];
     [menu addItem:NSMenuItem.separatorItem];
+    if (menu != _menu) [self add:@"打开主窗口" to:menu action:@selector(showPage:)];
     [self add:pvm ? @"重新连接侬" : @"连接侬" to:menu action:@selector(connect:)];
-    [menu addItem:NSMenuItem.separatorItem];
-
-    NSMenu *m = [self submenu:@"信号" in:menu];
-    NSString *signal = Key(self.wantedSignal);
-    NSDictionary *names = @{@"960x720": @"720p　960×720", @"1280x720": @"720p　1280×720",
-                            @"1920x480": @"480p　1920×480", @"1440x480": @"480p　1440×480", @"1360x480": @"480p　1360×480"};
-    for (NSString *s in Signals(720)) {
-        NSMenuItem *i = [self add:names[s] to:m action:@selector(pickSignal:)];
-        i.representedObject = s;
-        i.state = family == 720 && [signal isEqual:s];
-    }
-    [m addItem:NSMenuItem.separatorItem];
-    NSMenuItem *autoItem = [self add:@"480p　按桌面自动选" to:m action:@selector(pickSignal:)];
-    autoItem.representedObject = @"auto";
-    autoItem.state = self.automaticSignal;
-    for (NSString *s in Signals(480)) {
-        NSMenuItem *i = [self add:names[s] to:m action:@selector(pickSignal:)];
-        i.representedObject = s;
-        i.state = family == 480 && !self.automaticSignal && [signal isEqual:s];
-    }
-
-    m = [self submenu:@"桌面" in:menu];
-    NSMenuItem *direct = [self add:family == 480 ? @"直通（画面会被压扁）" : @"直通" to:m action:@selector(pickDesk:)];
-    direct.representedObject = @"direct";
-    direct.state = desk.width == 0;
-    for (NSArray<NSValue *> *group in @[Desk.sizes43, Desk.sizes169]) {
-        [m addItem:NSMenuItem.separatorItem];
-        [self add:group == Desk.sizes43 || [group isEqual:Desk.sizes43] ? @"LoDPI　4:3" : @"LoDPI　16:9" to:m action:NULL];
-        for (NSValue *v in group) {
-            CGSize s = v.sizeValue;
-            int lines = family == 480 ? 480 : 720;
-            NSString *note = s.height == lines ? @"　一行对一行" : s.height == 2 * lines ? @"　两行合一行" : @"";
-            NSMenuItem *i = [self add:[Text(s) stringByAppendingString:note] to:m action:@selector(pickDesk:)];
-            i.representedObject = Key(s);
-            i.state = CGSizeEqualToSize(s, desk);
-        }
-    }
-
-    m = [self submenu:@"侬的画面形状" in:menu];
-    BOOL wide = self.aspect > 1.5;
-    NSMenuItem *four = [self add:@"4:3" to:m action:@selector(pickShape:)], *sixteen = [self add:family == 480 ? @"16:9（侬的 16:9 键亮着）" : @"16:9" to:m action:@selector(pickShape:)];
-    sixteen.tag = 1;
-    four.state = !wide;
-    sixteen.state = wide;
-
-    m = [self submenu:@"扫描线" in:menu];
-    Adjust a = self.adjust;
-    for (NSNumber *n in @[@0, @240, @360]) {
-        BOOL fits = n.intValue == 0 || LinesPerRow((int)self.wantedSignal.height, n.intValue) > 0;
-        NSMenuItem *i = [self add:n.intValue ? [NSString stringWithFormat:@"%@ 线", n] : @"关" to:m action:fits ? @selector(pickLook:) : NULL];
-        i.tag = n.intValue;
-        i.state = a.look == n.intValue;
-    }
-    [menu addItem:NSMenuItem.separatorItem];
-
-    [self add:@"画面调节……" to:menu action:@selector(showPanel:)];
-    m = [self submenu:@"预设" in:menu];
-    NSDictionary *presets = [_store dictionaryForKey:@"presets"];
-    [self add:@"原样" to:m action:@selector(usePreset:)];
-    for (NSString *name in [presets.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
-        [self add:name to:m action:@selector(usePreset:)].representedObject = name;
-    }
-    [m addItem:NSMenuItem.separatorItem];
-    [self add:@"把现在的调节存为预设……" to:m action:@selector(savePreset:)];
-    if (presets.count) {
-        NSMenu *del = [self submenu:@"删除预设" in:m];
-        for (NSString *name in [presets.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)]) {
-            [self add:name to:del action:@selector(deletePreset:)].representedObject = name;
-        }
-    }
-    m = [self submenu:@"测试图" in:menu];
-    for (NSArray *t in PatternWindow.patterns) [self add:t[0] to:m action:pvm ? @selector(showPattern:) : NULL].representedObject = t[1];
-    [m addItem:NSMenuItem.separatorItem];
-    [self add:@"关掉测试图" to:m action:@selector(hidePattern:)];
-
+    if (_pattern) [self add:@"关掉测试图" to:menu action:@selector(hidePattern:)];
     int stray = _desk && pvm && _phase == Ready ? CountWindowsOn(pvm) : 0;
     if (stray) [self add:[NSString stringWithFormat:@"搬出被盖住的窗口（%d 个）", stray] to:menu action:@selector(rescue:)];
+    [menu addItem:NSMenuItem.separatorItem];
+
+    [self fill:[self submenu:@"信号" in:menu] with:SignalMenu];
+    [self fill:[self submenu:@"桌面" in:menu] with:DeskMenu];
+    [self fill:[self submenu:@"侬的画面形状" in:menu] with:ShapeMenu];
+    [self fill:[self submenu:@"扫描线" in:menu] with:LookMenu];
+    [self fill:[self submenu:@"预设" in:menu] with:PresetMenu];
     [menu addItem:NSMenuItem.separatorItem];
 
     [self add:@"自动连接（拔插、唤醒之后）" to:menu action:@selector(toggleAuto:)].state = [_store boolForKey:@"autoConnect"];
     [self add:@"登录时打开" to:menu action:@selector(toggleLogin:)].state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled;
     [self add:@"手动选转接器……" to:menu action:@selector(chooseAdapter:)];
     [self add:@"还原转接器自己的 EDID" to:menu action:@selector(restoreAdapter:)];
+    if (menu == _menu) return;
     [menu addItem:NSMenuItem.separatorItem];
-    [self add:@"退出" to:menu action:@selector(quit:)];
+    [self add:@"退出 Non" to:menu action:@selector(terminate:)].target = NSApp;
 }
 
 // ---------------------------------------------------------------- menu actions
@@ -606,6 +853,7 @@ static void ReplaceOtherInstances(void) {
 - (void)pickSignal:(NSMenuItem *)i {
     NSString *s = i.representedObject;
     int family = [s isEqual:@"auto"] || [s hasSuffix:@"x480"] ? 480 : 720;
+    [self endTrial:NO];
     [_store setInteger:family forKey:@"family"];
     [_store setObject:s forKey:[self key:@"signal"]];
     [self settingsChanged];
@@ -618,13 +866,11 @@ static void ReplaceOtherInstances(void) {
     Adjust a = self.adjust;
     a.look = (int)i.tag;
     [self changed:a];
-    [self refreshPanel];
 }
 
 - (void)settingsChanged {
     _reverts = 0;
-    if (self.wantedDesk.width > 0 && !self.mayCapture) [self askCapture:nil];
-    [self refreshPanel];
+    if (self.wantedBase.width > 0 && !self.mayCapture) [self askCapture:nil];
     [self begin];
 }
 
@@ -642,25 +888,49 @@ static void ReplaceOtherInstances(void) {
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]];
 }
 
-- (void)showPanel:(id)sender {
-    if (!_panel) {
-        _panel = [AdjustPanel new];
+- (void)showPage:(id)sender {
+    if (!_page) {
+        _page = [MainWindow new];
         __weak App *me = self;
-        _panel.changed = ^(Adjust a) { [me changed:a]; };
-        _panel.pattern = ^(NSString *key) { [me patternNamed:key]; };
+        _page.connect = ^{ [me connect:nil]; };
+        _page.fill = ^(NSMenu *m, int which) { [me fill:m with:which]; };
+        _page.changed = ^(Adjust a) { [me changed:a]; };
+        _page.pattern = ^(NSString *key) { [me patternNamed:key]; };
+        _page.timing = ^(double later, double sync) { [me tryLater:later sync:sync]; };
+        _page.answer = ^(BOOL keep) { [me endTrial:keep]; };
+        _page.wantsDesk = ^{ [me useDesk]; };
     }
-    [self refreshPanel];
-    [_panel show];
+    [self refreshPage];
+    [_page showAwayFrom:@[@(PVMOnline()), @(_desk.displayID)]];
 }
 
-- (void)refreshPanel {
-    [_panel setAdjust:self.adjust desk:self.wantedDesk.width > 0 && self.mayCapture lines:(int)self.wantedSignal.height];
+- (void)refreshPage {
+    if (!_page) return;
+    CGSize signal = self.wantedSignal, base = self.wantedBase;
+    int w = (int)signal.width, h = (int)signal.height;
+    Adjust a = self.effective;
+    CGRect picture = {CGPointZero, signal};
+    if (_desk && base.width > 0) picture = PictureFrame(MakeUniforms(a, signal, base, self.aspect));
+    PageState s = {
+        .online = PVMOnline() != 0, .ready = _phase == Ready, .desk = base.width > 0 && (_desk || self.mayCapture), .size = self.wantedDesk, .lines = h,
+        .standard = TimingOf(_edid, w, h), .now = TimingOf(_active ?: _edid, w, h), .question = _question,
+    };
+    s.left = MAX(CGRectGetMinX(picture) / w, a.left) * s.standard.active;
+    s.right = MAX(1 - CGRectGetMaxX(picture) / w, a.right) * s.standard.active;
+    [_page setAdjust:self.adjust state:s pattern:_pattern status:self.status];
 }
 
+// What the page offers when a setting needs a virtual desktop: the one closest to going straight through.
+- (void)useDesk {
+    [_store setObject:self.family == 480 ? @"640x480" : @"960x720" forKey:[self key:@"desk"]];
+    [self settingsChanged];
+}
+
+// A preset is a look. How the picture sits on this tube stays as it is.
 - (void)usePreset:(NSMenuItem *)i {
     NSString *name = i.representedObject;
-    [self changed:AdjustFromDictionary(name ? [_store dictionaryForKey:@"presets"][name] : nil)];
-    [self refreshPanel];
+    Adjust a = AdjustFromDictionary(name ? [_store dictionaryForKey:@"presets"][name] : nil);
+    [self changed:WithPlacementOf(a, self.adjust)];
 }
 
 - (void)savePreset:(id)sender {
@@ -686,14 +956,7 @@ static void ReplaceOtherInstances(void) {
     [_store setObject:all forKey:@"presets"];
 }
 
-- (void)patternNamed:(NSString *)key {
-    CGDirectDisplayID d = _desk ? _desk.displayID : PVMOnline();
-    if (!d) return;
-    if (!_pattern) _pattern = [PatternWindow new];
-    [_pattern show:key on:d];
-}
-- (void)showPattern:(NSMenuItem *)i { [self patternNamed:i.representedObject]; }
-- (void)hidePattern:(id)sender { [_pattern close]; }
+- (void)hidePattern:(id)sender { [self patternNamed:nil]; }
 
 - (void)rescue:(id)sender {
     CGDirectDisplayID pvm = PVMOnline();
@@ -750,24 +1013,6 @@ static void ReplaceOtherInstances(void) {
     [self stop:i > 0 ? @"转接器已还原，点“连接侬”重新接管" : @"没有看到侬的转接器"];
 }
 
-// A squeezed 480-line desktop is no use without the overlay, so leave the PVM on 960×720.
-- (void)quit:(id)sender {
-    [NSObject cancelPreviousPerformRequestsWithTarget:self];
-    BOOL squeezed = self.family == 480 && _phase != Stopped;
-    _phase = Working;
-    [self takeDown];
-    CGDirectDisplayID pvm = PVMOnline();
-    if (squeezed && pvm) {
-        Pause(1.2);
-        int mode = FindMode(pvm, 960, 720);
-        CGDisplayConfigRef cfg;
-        if (mode >= 0 && CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess) {
-            ConfigureMode(cfg, pvm, mode);
-            CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently);
-        }
-    }
-    [NSApp terminate:nil];
-}
 @end
 
 int RunApp(void) {
@@ -777,7 +1022,7 @@ int RunApp(void) {
     static App *delegate;
     delegate = [App new];
     app.delegate = delegate;
-    app.activationPolicy = NSApplicationActivationPolicyAccessory;
+    app.activationPolicy = NSApplicationActivationPolicyRegular;
     [app run];
     return 0;
 }

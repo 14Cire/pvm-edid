@@ -2,21 +2,23 @@
 
 让 Apple Silicon 的 Mac 经过 USB-C 转 VGA 转接器，在显像管监视器上输出合适的画面。为 Sony PVM-D14L5J 写的，换一份 EDID 也能用在别的 CRT 上。
 
-主体是一个菜单栏程序 **Non**（“侬”，我给这台 PVM 起的名字），做三件事：
+主体是一个桌面应用 **Non**（“侬”，我给这台 PVM 起的名字），做三件事：
 
 - **连接。** PVM 的 RGB 输入没有 EDID（显示器告诉电脑自己支持什么的那份数据），转接器就给 Mac 报一份自己的通用列表，macOS 从里面挑出来的分辨率不是同步不上，就是比例不对。Non 把那一路的 EDID 换成自己写的一份，再切到选好的信号；拔插和唤醒之后自动再来一次。
 - **480p 的 4:3 桌面。** 真正的 480 行信号，扫描线是监视器自己扫出来的，桌面比例又是对的。做法见下面。
-- **画面调节。** 高度、宽度、位置、几何、分区的红蓝汇聚、扫描线、伽马，全在 Mac 上算，不动监视器的设置。
+- **画面调节。** 可见范围、几何、分区的红蓝汇聚、扫描线、伽马、行时序，全在 Mac 这边改，不动监视器的设置；测试图跟着一起变。
 
 ## 使用
 
 1. 装好 Xcode Command Line Tools（没装过的话，第一次运行会自动弹出安装窗口）。
-2. 双击 `pvm-auto.command`。它会编译并打开 Non，Non 随即找到转接器、写入 EDID、切到 960×720。
-3. 之后都在菜单栏里操作。想让它跟着系统启动，勾上“登录时打开”；想装进“应用程序”，运行 `./build.sh install`。
+2. 双击 `pvm-auto.command`。它会编译 Non，装进“应用程序”并打开；Non 随即找到转接器、写入 EDID、切到 960×720。
+3. 之后直接打开 Non。信号、桌面、测试图和各项调节都在主窗口里；窗口关掉之后它继续工作，从程序坞或菜单栏的图标可以再打开。想让它跟着系统启动，在“侬”菜单里勾上“登录时打开”。
+
+更新源码之后，再双击一次 `pvm-auto.command`。
 
 用 Safari 或 Chrome 下载 zip 的话，macOS 会拦住 `.command` 文件。用 `git clone` 下载就没有这个问题，或者在终端里对解压后的文件夹执行 `xattr -dr com.apple.quarantine <文件夹>`。
 
-遇到不认识的转接器，点“手动选转接器……”选一次，之后会记住。不要选普通显示器；选错了点“还原转接器自己的 EDID”。
+遇到不认识的转接器，在“侬”菜单里点“手动选转接器……”选一次，之后会记住。不要选普通显示器；选错了点“还原转接器自己的 EDID”。
 
 ### 权限
 
@@ -46,29 +48,49 @@ Non 建一块虚拟屏，让 macOS 在上面按普通的 4:3 排版，再把画�
 - 640×480 最清楚，也最挤；行数越多地方越大，小字越虚。
 - 也可以自己指定 1920×480、1440×480 或 1360×480。
 - 720p 信号下同样能用这些桌面，低分辨率的画面配 240 或 360 线扫描线很合适。720p 想保持清晰又要调几何，就选 960×720，那是逐点对应的。
-- 监视器切到 16:9 时，在“侬的画面形状”里也选 16:9。桌面和画面形状不一样时会留黑边，不会变形。
+- 监视器切到 16:9 时，“形状”也选 16:9。桌面和画面形状不一样时会留黑边，不会变形。
 - 从直通换到 LoDPI 时，原来开在监视器上的窗口会被盖住，菜单里会出现“搬出被盖住的窗口”。
 
-## 画面调节
+## 测试图和调节
 
-每种信号（720p、480p）各记一套，可以存成预设。
+主窗口开在 Mac 自己的屏幕上，上半部分选测试图，下半部分是滑块；测试图铺在监视器上，拖滑块时马上跟着变。键盘也能操作：左右方向键换图，Esc 关掉。不开 Non 的话，用浏览器打开 `pattern.html` 拖过去，按 F 全屏。
 
-- **画面**：高度、宽度、上下、左右；扫描线和暗线深浅。扫描线按整行对齐，改高度也不会出现摩尔纹。
+720p 和 480p 各记一套。扫描线、颜色、留黑在直通时也能用，而且不抓屏；其余的要先选一档 LoDPI 桌面。几何、汇聚、扫描线和颜色可以存成预设；可见范围、位置和留黑跟着监视器走，不进预设。
+
+### 可见范围
+
+显像管总有一圈画面落在看不见的边上（过扫描）。把看得见的部分占多宽、多高告诉 Non，虚拟桌面就裁成那么大，正好放进去：640×480 在宽 92%、高 94% 时是 588×450。像素的大小不变，仍然一行对一行，不会变虚。
+
+点“可见边框”来找这两个数：白框是桌面的边，蓝色是桌面以外的部分。先用“左右”“上下”对正，再把宽和高调到四条白边都刚好露出来。
+
+### 画面、几何、汇聚、颜色
+
+- **画面**：缩放、扫描线和暗线深浅。扫描线按整行对齐，改了高度也不会出现摩尔纹。
 - **几何**：顶部收窄、底部收窄（相当于 U.PIN、L.PIN）、梯形、枕形、倾斜、弓形。
 - **汇聚**：把画面分成 3×3 个位置，分别挪动红色和蓝色，去就绿色。
 - **颜色**：伽马、黑位、红绿蓝增益。
 
-软件只能在信号已有的行数里缩小、移动或裁切，不能让显像管扫得更高；上下的黑边要靠监视器自己的 V SIZE。扫描线和颜色在直通时也能用，而且不抓屏；其余几项要先选一档 LoDPI 桌面。
+软件只能在信号已有的行数里裁切、移动或缩放，不能让显像管扫得更高；上下的黑边要靠监视器自己的 V SIZE。
+
+### 时序
+
+监视器在每行开头的一小段黑里校准黑电平，这叫钳位。如果钳位的那一下落在了画面上，亮的就被当成了黑，大面积的亮画面会发暗、不匀。PVM 的维修菜单里可以用 CLP P DLY 挪动钳位的时刻；Non 从信号这边解决同一个问题：
+
+- **左边、右边留黑**：每行的头尾留一点黑，马上生效，信号不变。可见范围小于 100% 时，桌面两侧本来就是黑的，已经算在里面。
+- **同步宽度、画面右移**：改 EDID 里的行时序，一行的总长不变。同步脉冲窄一些，后面的黑（后肩）就长一些，画面基本不动。监视器要重新同步，会黑屏几秒；之后 Non 会问画面正不正常，15 秒内不点“保留”就自动还原。
+- “钳位”测试图用来看要留多少：每条白带离边缘的距离不同，哪一条开始不发暗，就留那条上写的数。
+
+如果转接器和监视器之间还有会重做同步的盒子，同步宽度传不过去，要先关掉它的同步处理。Extron 的 RGB 160xi 是把 DDSP 拨到 On，这时它的 H SHIFT 旋钮不起作用。
 
 ## 限制
 
-- LoDPI 桌面要抓屏再重画，会多出一点延迟，菜单第一行会显示测到的数值。看视频没有感觉，动作游戏不合适。
+- LoDPI 桌面要抓屏再重画，会多出一点延迟，主窗口第一行会显示测到的数值。看视频没有感觉，动作游戏不合适。
 - 受版权保护的视频（Netflix、Apple TV+ 等）在 LoDPI 桌面上是黑块，系统不让抓。直通时不受影响。
 - 抓屏期间，屏幕右上角有一个系统的紫色小点，关不掉。
 - **换显示器之前先查它支持的行频。** 这份 EDID 只为 PVM-D14L5J 写。行频超出范围，轻则不同步，老显像管电视和监视器还可能受损。
 - 用到的 IOAVService、CGS 和 CGVirtualDisplay 是 Apple 没有公开的接口，系统更新后可能失效；只支持 Apple Silicon，macOS 14 以上，测过的是 26 和 27。
 - 对转接器的改动不写进硬件，重启或拔插后自动恢复。Non 退出或崩溃时，虚拟屏随之消失。
-- EDID 和信号只在我自己的一台 Mac 和一台监视器上用过；LoDPI 桌面和画面调节目前只对着模拟的监视器测过（见“测试”），真机上可能还有没碰到的问题。
+- 只在我自己的一台 Mac 和一台监视器上用过。改行时序目前只对着模拟的监视器测过（见“测试”），真机上可能还有没碰到的问题。
 
 ## 命令行
 
@@ -84,10 +106,6 @@ Non 建一块虚拟屏，让 macOS 在上面按普通的 4:3 排版，再把画�
 ```
 
 Non 开着的时候会把信号切回菜单里选的那一种，要用 `extend` 或 `setmode` 就先退出它。`run.sh` 和 `modes.sh` 是带提示的版本，分别对应 `apply` 和 `setmode`。
-
-## 测试图
-
-菜单里的“测试图”直接铺满监视器，按 Esc 关掉，左右方向键切换：网格加圆、汇聚网格、PLUGE、75% 彩条、灰阶、纯色。不开 Non 的话，用浏览器打开 `pattern.html` 拖过去，按 F 全屏。
 
 ## EDID 里的模式
 
@@ -113,4 +131,4 @@ Non 开着的时候会把信号切回菜单里选的那一种，要用 `extend` 
 
 ---
 
-**In English.** A menu-bar app for Apple Silicon Macs that drives a CRT monitor through a USB-C to VGA adapter. It overrides the adapter's EDID at runtime, keeps the chosen signal across replugs and sleep, and can lay the desktop out on a low-resolution virtual screen that is stretched onto a real 480-line signal, so a 4:3 tube shows square pixels with its own scanlines. Size, geometry, per-region convergence, scanlines and gamma are adjusted in a Metal shader. The bundled EDID is for the Sony PVM-D14L5J: check your monitor's horizontal scan range before using it with anything else, because an unsupported rate can damage old CRTs. It relies on private macOS APIs, changes only the output you pick, and is undone by a restart, a replug or `./pvm-edid reset`. The interface is in Chinese.
+**In English.** A desktop app for Apple Silicon Macs that drives a CRT monitor through a USB-C to VGA adapter. It overrides the adapter's EDID at runtime, keeps the chosen signal across replugs and sleep, and can lay the desktop out on a low-resolution virtual screen that is stretched onto a real 480-line signal, so a 4:3 tube shows square pixels with its own scanlines. The desktop can be cut to the part the tube shows, so overscan hides nothing. Geometry, per-region convergence, scanlines, gamma and the line timing are adjusted from the Mac, with test patterns that follow along. The bundled EDID is for the Sony PVM-D14L5J: check your monitor's horizontal scan range before using it with anything else, because an unsupported rate can damage old CRTs. It relies on private macOS APIs, changes only the output you pick, and is undone by a restart, a replug or `./pvm-edid reset`. The interface is in Chinese.

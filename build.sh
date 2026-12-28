@@ -1,7 +1,8 @@
 #!/bin/bash
 # 编译 Non.app（要先装 Xcode 或 Xcode Command Line Tools）。
-#   ./build.sh            → build/Non.app，外加命令行用的 ./pvm-edid
-#   ./build.sh install    → 再复制一份到“应用程序”
+#   ./build.sh            → build/Non.app
+#   ./build.sh install    → 装进“应用程序”，换掉旧的
+# 命令行用的 ./pvm-edid 是指向它的快捷方式。
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -34,12 +35,19 @@ else
     echo "▸ 已做本机签名"
 fi
 
-ln -sfn "${APP}/Contents/MacOS/Non" pvm-edid
-
 if [ "${1:-}" = install ]; then
-    rm -rf /Applications/Non.app
-    cp -R "${APP}" /Applications/
-    echo "✓ 装好了：/Applications/Non.app"
+    DEST=/Applications
+    [ -w "${DEST}" ] || DEST="${HOME}/Applications"
+    mkdir -p "${DEST}"
+    pkill -x Non && sleep 3         # 让开着的那个先把侬收拾好再退出
+    if ! rm -rf "${DEST}/Non.app"; then
+        echo "✗ 换不掉旧的 Non：到“系统设置 → 隐私与安全性 → App 管理”里打开“终端”，再运行一次。"
+        exit 1
+    fi
+    mv "${APP}" "${DEST}/"          # 不留第二份，免得系统分不清
+    APP="${DEST}/Non.app"
+    echo "✓ 装好了：${APP}"
 else
     echo "✓ 编译好了：${APP}"
 fi
+ln -sfn "${APP}/Contents/MacOS/Non" pvm-edid

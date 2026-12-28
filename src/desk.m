@@ -50,13 +50,10 @@ static NSArray<NSValue *> *Sizes(const int (*list)[2], int n) {
     return Sizes(list, sizeof list / sizeof *list);
 }
 
-+ (BOOL)offers:(CGSize)size {
-    NSValue *v = [NSValue valueWithSize:size];
-    return [self.sizes43 containsObject:v] || [self.sizes169 containsObject:v];
-}
++ (BOOL)allows:(CGSize)s { return s.width >= 320 && s.height >= 240 && s.width <= kMaxWide && s.height <= kMaxHigh; }
 
 - (instancetype)initWithSize:(CGSize)size {
-    if (!(self = [super init]) || !Desk.available || ![Desk offers:size]) return nil;
+    if (!(self = [super init]) || !Desk.available || ![Desk allows:size]) return nil;
     id<VirtualDescriptor> d = [DescriptorClass() new];
     d.queue = dispatch_get_main_queue();
     d.name = @"侬 LoDPI";
@@ -79,7 +76,7 @@ static NSArray<NSValue *> *Sizes(const int (*list)[2], int n) {
 // Always a list of one. In a longer list macOS marks 640×480 and 720×540 as unusable and
 // refuses to switch to them; as the only mode of the screen they work.
 - (BOOL)resize:(CGSize)size {
-    if (![Desk offers:size]) return NO;
+    if (![Desk allows:size]) return NO;
     id mode = [(id<VirtualMode>)[ModeClass() alloc] initWithWidth:(unsigned)size.width height:(unsigned)size.height refreshRate:60];
     id<VirtualSettings> s = [SettingsClass() new];
     s.hiDPI = 0;

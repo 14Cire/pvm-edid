@@ -81,9 +81,19 @@ void ForgetAdapters(void) { if (gAdaptersPath) unlink(gAdaptersPath.fileSystemRe
 
 typedef void (^ServiceBlock)(int index, NSString *loc, IOAVServiceRef av, NSData *edid);
 
+// tests/run.sh has no adapter: a file stands in for the one output and its EDID.
+static NSString *PretendOutput(void) {
+    const char *p = getenv("NON_PRETEND_OUTPUT");
+    return p ? @(p) : nil;
+}
+
 // Calls `block` once per external output, numbered from 1 in IORegistry order
 // (av is NULL if the output cannot be opened). Returns the count, or -1 on error.
 static int ForEachExternalService(ServiceBlock block) {
+    if (PretendOutput()) {
+        block(1, @"External", (__bridge IOAVServiceRef)@"pretend", [NSData dataWithContentsOfFile:PretendOutput()]);
+        return 1;
+    }
     io_iterator_t it = IO_OBJECT_NULL;
     if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("DCPAVServiceProxy"), &it) != KERN_SUCCESS) {
         fprintf(stderr, "Cannot find DCPAVServiceProxy services.\n");
@@ -168,6 +178,7 @@ BOOL SetEDID(int target, NSData *edid) {
     ForEachExternalService(^(int index, NSString *loc, IOAVServiceRef av, NSData *cur) {
         if (index != target || !av) return;
         found = YES;
+        if (PretendOutput()) { ok = [edid ?: [NSData data] writeToFile:PretendOutput() atomically:YES]; return; }
         IOReturn r = edid ? IOAVServiceSetVirtualEDIDMode(av, 1, (__bridge CFDataRef)edid)
                           : IOAVServiceSetVirtualEDIDMode(av, 0, NULL);
         if (r == kIOReturnSuccess) ok = YES;
@@ -175,6 +186,73 @@ BOOL SetEDID(int target, NSData *edid) {
     });
     if (!found) fprintf(stderr, "No external display with index %d that can be opened.\n", target);
     return ok;
+}
+
+NSData *PVMEDID(void) {
+    __block NSData *d = nil;
+    ForEachExternalService(^(int index, NSString *loc, IOAVServiceRef av, NSData *cur) {
+        uint16_t v = 0, m = 0;
+        if (EDIDIDs(cur, &v, &m) && v == kPVMVendor && m == kPVMModel) d = cur;
+    });
+    return d;
+}
+
+// ---------------------------------------------------------------- line timing
+
+// Calls `block` with each 18-byte detailed timing of the base block and the CTA extension.
+static void ForEachTiming(NSMutableData *edid, void (^block)(uint8_t *t)) {
+    uint8_t *b = edid.mutableBytes;
+    if (edid.length < 128) return;
+    for (int i = 0; i < 4; i++) if (b[54 + 18 * i] | b[55 + 18 * i]) block(b + 54 + 18 * i);
+    if (edid.length < 256 || b[128] != 2 || b[130] < 4) return;
+    for (int o = 128 + b[130]; o + 18 <= 255 && (b[o] | b[o + 1]); o += 18) block(b + o);
+}
+
+static double Clock(const uint8_t *t) { return (t[0] | t[1] << 8) / 100.0; }
+static int Active(const uint8_t *t)   { return t[2] | (t[4] & 0xF0) << 4; }
+static int Blank(const uint8_t *t)    { return t[3] | (t[4] & 0x0F) << 8; }
+static int LineCount(const uint8_t *t) { return t[5] | (t[7] & 0xF0) << 4; }
+static int Front(const uint8_t *t)    { return t[8] | (t[11] & 0xC0) << 2; }
+static int Sync(const uint8_t *t)     { return t[9] | (t[11] & 0x30) << 4; }
+
+static LineTiming Read(const uint8_t *t) {
+    double c = Clock(t);
+    return (LineTiming){c, Front(t) / c, Sync(t) / c, (Blank(t) - Front(t) - Sync(t)) / c, Active(t) / c};
+}
+
+LineTiming TimingOf(NSData *edid, int width, int lines) {
+    __block LineTiming r = {0};
+    ForEachTiming([edid mutableCopy], ^(uint8_t *t) { if (Active(t) == width && LineCount(t) == lines) r = Read(t); });
+    return r;
+}
+
+// Leave some front porch, and enough back porch for the monitor to find black in.
+Limits TimingLimits(LineTiming t) {
+    return (Limits){-(t.back - 0.6), t.front - 0.15, fmin(0.4, t.sync), t.sync + t.back - 0.6};
+}
+
+NSData *Retime(NSData *edid, int lines, double later, double sync) {
+    if (later == 0 && sync == 0) return edid;
+    NSMutableData *d = [edid mutableCopy];
+    ForEachTiming(d, ^(uint8_t *t) {
+        if (LineCount(t) != lines) return;
+        LineTiming now = Read(t);
+        Limits l = TimingLimits(now);
+        double move = fmin(fmax(later, l.laterMin), l.laterMax), width = sync > 0 ? fmin(fmax(sync, l.syncMin), l.syncMax) : now.sync;
+        int front = Front(t) - (int)lround(move * now.clock), pulse = (int)lround(width * now.clock);
+        int most = Blank(t) - front - (int)lround(0.6 * now.clock);        // both at once must fit, too
+        pulse = MAX(1, MIN(pulse, most));
+        t[8] = front & 0xFF;
+        t[9] = pulse & 0xFF;
+        t[11] = (t[11] & 0x0F) | (front >> 8 & 3) << 6 | (pulse >> 8 & 3) << 4;
+    });
+    uint8_t *b = d.mutableBytes;
+    for (NSUInteger block = 0; block + 128 <= d.length; block += 128) {
+        uint8_t sum = 0;
+        for (int i = 0; i < 127; i++) sum += b[block + i];
+        b[block + 127] = (uint8_t)(256 - sum);
+    }
+    return d;
 }
 
 // ---------------------------------------------------------------- display modes

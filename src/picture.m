@@ -6,12 +6,12 @@
 
 // ---------------------------------------------------------------- settings
 
-const Adjust kNeutral = {.height = 1, .width = 1, .dark = 1, .gamma = 1, .gain = {1, 1, 1}};
+const Adjust kNeutral = {.visW = 1, .visH = 1, .height = 1, .width = 1, .dark = 1, .gamma = 1, .gain = {1, 1, 1}};
 
 NSDictionary *AdjustToDictionary(Adjust a) {
     NSMutableArray *conv = [NSMutableArray array];
     for (int c = 0; c < 2; c++) for (int i = 0; i < 9; i++) for (int k = 0; k < 2; k++) [conv addObject:@(a.conv[c][i][k])];
-    return @{@"height": @(a.height), @"width": @(a.width), @"x": @(a.x), @"y": @(a.y),
+    return @{@"visW": @(a.visW), @"visH": @(a.visH), @"left": @(a.left), @"right": @(a.right), @"height": @(a.height), @"width": @(a.width), @"x": @(a.x), @"y": @(a.y),
              @"top": @(a.top), @"bottom": @(a.bottom), @"trapezoid": @(a.trapezoid), @"pin": @(a.pin),
              @"angle": @(a.angle), @"bow": @(a.bow), @"conv": conv, @"look": @(a.look), @"dark": @(a.dark),
              @"gamma": @(a.gamma), @"black": @(a.black), @"gain": @[@(a.gain[0]), @(a.gain[1]), @(a.gain[2])]};
@@ -21,7 +21,7 @@ Adjust AdjustFromDictionary(NSDictionary *d) {
     Adjust a = kNeutral;
     if (![d isKindOfClass:[NSDictionary class]]) return a;
 #define READ(field) if ([d[@#field] isKindOfClass:[NSNumber class]]) a.field = [d[@#field] floatValue]
-    READ(height); READ(width); READ(x); READ(y); READ(top); READ(bottom); READ(trapezoid); READ(pin);
+    READ(visW); READ(visH); READ(left); READ(right); READ(height); READ(width); READ(x); READ(y); READ(top); READ(bottom); READ(trapezoid); READ(pin);
     READ(angle); READ(bow); READ(dark); READ(gamma); READ(black);
 #undef READ
     if ([d[@"look"] isKindOfClass:[NSNumber class]]) a.look = [d[@"look"] intValue];
@@ -31,6 +31,10 @@ Adjust AdjustFromDictionary(NSDictionary *d) {
     if ([gain isKindOfClass:[NSArray class]] && gain.count == 3)
         for (int i = 0; i < 3; i++) a.gain[i] = [gain[i] floatValue];
     // A bad value here could leave the PVM without a usable picture.
+    a.visW = fminf(fmaxf(a.visW, 0.5f), 1);
+    a.visH = fminf(fmaxf(a.visH, 0.5f), 1);
+    a.left = fminf(fmaxf(a.left, 0), 0.2f);
+    a.right = fminf(fmaxf(a.right, 0), 0.2f);
     a.height = fminf(fmaxf(a.height, 0.2f), 2);
     a.width = fminf(fmaxf(a.width, 0.2f), 2);
     a.gamma = fminf(fmaxf(a.gamma, 0.3f), 3);
@@ -43,9 +47,14 @@ static BOOL HasConvergence(Adjust a) {
     return NO;
 }
 
-BOOL AdjustNeedsDesk(Adjust a) {
-    return a.height != 1 || a.width != 1 || a.x != 0 || a.y != 0 || a.top != 0 || a.bottom != 0 ||
-           a.trapezoid != 0 || a.pin != 0 || a.angle != 0 || a.bow != 0 || HasConvergence(a);
+Adjust WithPlacementOf(Adjust a, Adjust p) {
+    a.visW = p.visW;
+    a.visH = p.visH;
+    a.x = p.x;
+    a.y = p.y;
+    a.left = p.left;
+    a.right = p.right;
+    return a;
 }
 
 int LinesPerRow(int signalLines, int look) {
@@ -54,34 +63,58 @@ int LinesPerRow(int signalLines, int look) {
     return n >= 2 ? n : 0;
 }
 
-Uniforms MakeUniforms(Adjust a, CGSize signal, CGSize desk, double aspect) {
-    double shape = desk.width / desk.height;
-    double kx = fmin(1, shape / aspect) * a.width, ky = fmin(1, aspect / shape) * a.height;
-    double cx = a.x / 960 * 2, cy = a.y / 720 * 2;
+// Share of the raster the full desktop fills in each direction.
+static void Fit(CGSize base, double aspect, double *w, double *h) {
+    double shape = base.width / base.height;
+    // 854×480 is 16:9 but for a third of a pixel; do not leave a sliver of black for that.
+    if (fabs(shape / aspect - 1) < 0.002) shape = aspect;
+    *w = fmin(1, shape / aspect);
+    *h = fmin(1, aspect / shape);
+}
+
+static double Even(double v) { return 2 * floor(v / 2 + 0.001); }
+
+CGSize VisibleSize(CGSize base, double aspect, Adjust a) {
+    double fw, fh;
+    Fit(base, aspect, &fw, &fh);
+    return CGSizeMake(Even(base.width * fmin(1, a.visW / fw)), Even(base.height * fmin(1, a.visH / fh)));
+}
+
+Uniforms MakeUniforms(Adjust a, CGSize signal, CGSize base, double aspect) {
+    double fw, fh;
+    Fit(base, aspect, &fw, &fh);
+    CGSize desk = VisibleSize(base, aspect, a);
+    // Size in pixels of the signal, and a position on whole pixels: 1:1 has to stay 1:1.
+    double w = fw * a.width * desk.width / base.width * signal.width;
+    double h = fh * a.height * desk.height / base.height * signal.height;
     Uniforms u = {
         .signal = simd_make_float2(signal.width, signal.height), .desk = simd_make_float2(desk.width, desk.height),
+        .black = simd_make_float2(round(a.left * signal.width), round(a.right * signal.width)),
         .top = a.top, .bottom = a.bottom, .trapezoid = a.trapezoid, .pin = a.pin, .angle = a.angle, .bow = a.bow,
         .lit = 1 - a.dark,
     };
     int per = LinesPerRow((int)signal.height, a.look);
-    if (per > 0) {
-        // Whole rows on whole lines, whatever the height; anything else would beat against the raster.
-        double rows = fmax(1, round(ky * signal.height / per)), lines = rows * per;
-        double first = round((1 + cy - ky) / 2 * signal.height);
-        ky = lines / signal.height;
-        cy = (2 * first + lines) / signal.height - 1;
+    if (per > 0) {   // whole rows on whole lines, or the look would beat against the raster
         u.perRow = per;
-        u.rows = rows;
-        u.firstLine = first;
+        u.rows = fmax(1, round(h / per));
+        h = u.rows * per;
     }
-    u.extent = simd_make_float2(kx, ky);
-    u.centre = simd_make_float2(cx, cy);
+    double left = round((signal.width - w) / 2 + a.x * signal.width / 960);
+    double top = round((signal.height - h) / 2 + a.y * signal.height / 720);
+    u.firstLine = top;
+    u.extent = simd_make_float2(w / signal.width, h / signal.height);
+    u.centre = simd_make_float2((2 * left + w) / signal.width - 1, (2 * top + h) / signal.height - 1);
     if (HasConvergence(a)) {
         u.converge = 1;
         for (int c = 0; c < 2; c++) for (int i = 0; i < 9; i++)
             u.offset[c * 9 + i] = simd_make_float2(a.conv[c][i][0] * signal.width / 960, a.conv[c][i][1] * signal.height / 720);
     }
     return u;
+}
+
+CGRect PictureFrame(Uniforms u) {
+    double w = u.extent.x * u.signal.x, h = u.extent.y * u.signal.y;
+    return CGRectMake((1 + u.centre.x) / 2 * u.signal.x - w / 2, (1 + u.centre.y) / 2 * u.signal.y - h / 2, w, h);
 }
 
 void ApplyTransfer(CGDirectDisplayID d, Adjust a) {
@@ -165,6 +198,7 @@ static NSWindow *CoverWindow(BOOL opaque) {
     NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 16, 16) styleMask:NSWindowStyleMaskBorderless
                                                 backing:NSBackingStoreBuffered defer:NO];
     w.releasedWhenClosed = NO;
+    w.canHide = NO;                            // hiding the app must not uncover the PVM
     w.level = NSScreenSaverWindowLevel;
     w.opaque = opaque;
     w.backgroundColor = opaque ? NSColor.blackColor : NSColor.clearColor;
@@ -193,9 +227,9 @@ static NSWindow *CoverWindow(BOOL opaque) {
 
     // @synchronized. Only the newest frame and settings are kept. The desktop runs at 60 Hz and
     // the PVM at 59.94: drawing every frame would build up a queue, and with it a delay.
-    CVPixelBufferRef _frame;
+    CVPixelBufferRef _frame, _still;
     double _frameTime;            // when it was shown on the desktop; 0 = drawn already
-    Uniforms _uniforms;
+    Uniforms _uniforms, _stillUniforms;
     BOOL _ready, _drawing;
 }
 
@@ -237,6 +271,9 @@ static NSWindow *CoverWindow(BOOL opaque) {
                                                                              reason:@"画面正在送往监视器"];
 }
 
+- (void)park { [_window orderOut:nil]; }
+- (void)stop { if (self.running) [self stopStream]; }
+
 - (void)stopStream {
     _generation++;
     SCStream *old = _stream;
@@ -262,12 +299,23 @@ static NSWindow *CoverWindow(BOOL opaque) {
 - (void)show:(CGDirectDisplayID)desk size:(CGSize)size {
     [self stopStream];
     _starting = YES;
-    NSUInteger g = _generation;
+    [self start:desk size:size tries:15 generation:_generation];
+}
+
+- (void)start:(CGDirectDisplayID)desk size:(CGSize)size tries:(int)tries generation:(NSUInteger)g {
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO completionHandler:^(SCShareableContent *content, NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             if (g != self->_generation) return;
             SCDisplay *display = nil;
             for (SCDisplay *d in content.displays) if (d.displayID == desk) display = d;
+            // Just after a change the list may be behind. A stream made from an old, larger size
+            // would take in what lies beyond the desktop, too.
+            if (tries > 0 && (!display || display.width != (NSInteger)size.width || display.height != (NSInteger)size.height)) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 5), dispatch_get_main_queue(), ^{
+                    if (g == self->_generation) [self start:desk size:size tries:tries - 1 generation:g];
+                });
+                return;
+            }
             if (!display) {
                 [self fail:error ? error.localizedDescription : @"系统的抓屏接口里看不到虚拟屏" generation:g];
                 return;
@@ -275,6 +323,7 @@ static NSWindow *CoverWindow(BOOL opaque) {
             SCStreamConfiguration *cfg = [SCStreamConfiguration new];
             cfg.width = (size_t)size.width;
             cfg.height = (size_t)size.height;
+            cfg.sourceRect = CGRectMake(0, 0, size.width, size.height);
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
             cfg.minimumFrameInterval = CMTimeMake(1, 120);   // asking for exactly 1/60 drops frames
             cfg.queueDepth = 4;
@@ -326,9 +375,21 @@ static NSWindow *CoverWindow(BOOL opaque) {
     [self wantDrawing];
 }
 
+- (void)setStill:(CVPixelBufferRef)still uniforms:(Uniforms)u {
+    @synchronized (self) {
+        if (!still && !_still) return;
+        if (still) CVPixelBufferRetain(still);
+        if (_still) CVPixelBufferRelease(_still);
+        _still = still;
+        _stillUniforms = u;
+    }
+    [self wantDrawing];
+}
+
 - (void)wantDrawing {
     @synchronized (self) {
-        if (_drawing || !_ready || !_frame || _uniforms.signal.x < 1) return;
+        BOOL live = _ready && _frame && _uniforms.signal.x > 0;
+        if (_drawing || !_layer || (!_still && !live)) return;
         _drawing = YES;
     }
     dispatch_async(_draw, ^{ [self drawNewest]; });
@@ -342,12 +403,14 @@ static NSWindow *CoverWindow(BOOL opaque) {
         double time;
         @synchronized (self) {                                  // so pick the frame only now
             _drawing = NO;
-            frame = _ready && _frame ? CVPixelBufferRetain(_frame) : NULL;
-            u = _uniforms;
-            time = _frameTime;
+            frame = _still ?: _ready ? _frame : NULL;
+            if (frame) CVPixelBufferRetain(frame);
+            u = _still ? _stillUniforms : _uniforms;
+            time = _still ? 0 : _frameTime;
             _frameTime = 0;
         }
         if (!frame) return;
+        u.desk = simd_make_float2(CVPixelBufferGetWidth(frame), CVPixelBufferGetHeight(frame));
         if (!drawable) {               // timed out; without a retry a still picture would stay stale
             CVPixelBufferRelease(frame);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 5), _draw, ^{ [self wantDrawing]; });
@@ -377,6 +440,7 @@ static NSWindow *CoverWindow(BOOL opaque) {
 
 - (void)close {
     [self stopStream];
+    [self setStill:NULL uniforms:(Uniforms){0}];
     dispatch_sync(_draw, ^{});     // nothing may still be using the layer
     [_window orderOut:nil];
     _window = nil;
@@ -385,38 +449,59 @@ static NSWindow *CoverWindow(BOOL opaque) {
     _activity = nil;
 }
 
-- (void)dealloc { if (_frame) CVPixelBufferRelease(_frame); }
+- (void)dealloc {
+    if (_frame) CVPixelBufferRelease(_frame);
+    if (_still) CVPixelBufferRelease(_still);
+}
 @end
 
-@implementation LineMask { NSWindow *_window; }
-
-- (void)cover:(CGDirectDisplayID)pvm perRow:(int)perRow dark:(float)dark {
-    if (perRow < 2 || dark <= 0) { [self close]; return; }
-    NSRect frame = WindowFrameForDisplay(pvm);
-    size_t h = (size_t)frame.size.height;
-    // One pixel wide is enough; the layer stretches it sideways.
-    CGColorSpaceRef gray = CGColorSpaceCreateDeviceRGB();
-    CGContextRef c = CGBitmapContextCreate(NULL, 1, h, 8, 4, gray, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
-    CGColorSpaceRelease(gray);
-    if (!c) return;
+// One pixel wide is enough; the layer stretches it sideways.
+static CGImageRef CreateLines(size_t h, int perRow, float dark) {
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    CGContextRef c = CGBitmapContextCreate(NULL, 1, h, 8, 4, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(rgb);
+    if (!c) return NULL;
     CGContextSetRGBFillColor(c, 0, 0, 0, dark);
     for (size_t y = perRow - 1; y < h; y += perRow) CGContextFillRect(c, CGRectMake(0, h - 1 - y, 1, 1));
     CGImageRef image = CGBitmapContextCreateImage(c);
     CGContextRelease(c);
+    return image;
+}
+
+@implementation Mask {
+    NSWindow *_window;
+    CALayer *_lines, *_left, *_right;
+}
+
+- (void)cover:(CGDirectDisplayID)pvm perRow:(int)perRow adjust:(Adjust)a {
+    BOOL lines = perRow >= 2 && a.dark > 0;
+    if (!lines && a.left <= 0 && a.right <= 0) { [self close]; return; }
     if (!_window) {
         _window = CoverWindow(NO);
         NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 16, 16)];
         v.layer = [CALayer layer];
         v.wantsLayer = YES;
         _window.contentView = v;
+        _lines = [CALayer layer];
+        _lines.magnificationFilter = _lines.minificationFilter = kCAFilterNearest;
+        _lines.contentsGravity = kCAGravityResize;
+        _left = [CALayer layer];
+        _right = [CALayer layer];
+        _left.backgroundColor = _right.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+        for (CALayer *l in @[_lines, _left, _right]) [v.layer addSublayer:l];
     }
+    NSRect frame = WindowFrameForDisplay(pvm);
+    double w = frame.size.width, h = frame.size.height;
     [_window setFrame:frame display:YES];
-    CALayer *layer = _window.contentView.layer;
-    layer.contentsScale = 1;
-    layer.magnificationFilter = layer.minificationFilter = kCAFilterNearest;
-    layer.contentsGravity = kCAGravityResize;
-    layer.contents = (__bridge id)image;
-    CGImageRelease(image);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    CGImageRef image = lines ? CreateLines((size_t)h, perRow, a.dark) : NULL;
+    _lines.contents = (__bridge id)image;
+    if (image) CGImageRelease(image);
+    _lines.frame = CGRectMake(0, 0, w, h);
+    _left.frame = CGRectMake(0, 0, round(a.left * w), h);
+    _right.frame = CGRectMake(w - round(a.right * w), 0, round(a.right * w), h);
+    [CATransaction commit];
     [_window orderFrontRegardless];
 }
 
