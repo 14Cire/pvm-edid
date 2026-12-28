@@ -1,0 +1,17 @@
+# Run by hand from the Actions page: builds Non on macOS 26 and 27, runs tests/run.sh and keeps the pictures.
+name: test
+on: workflow_dispatch
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, xcode-27]    # the xcode-27 machines run macOS 27
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: tests/run.sh out
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with: { name: "pictures-${{ matrix.os }}", path: out, if-no-files-found: ignore }

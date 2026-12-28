@@ -1,11 +1,8 @@
 #!/bin/bash
 # List every display mode macOS has for the PVM (including hidden "unsafe" ones) and switch to one.
+# Quit Non first: it would switch back to the signal chosen in its menu.
 cd "$(dirname "$0")" || exit 1
-
-if [ ! -x ./pvm-edid ] || [ pvm-edid.m -nt pvm-edid ]; then
-    echo "正在编译 pvm-edid ……"
-    clang -fobjc-arc -framework Foundation -framework IOKit -framework CoreGraphics -o pvm-edid pvm-edid.m || exit 1
-fi
+[ -x ./pvm-edid ] || ./build.sh || exit 1
 
 echo
 ./pvm-edid modes || { echo; echo "没找到 PVM。如果重启或重新插拔过，先双击一次 pvm-auto.command（或运行 run.sh）再来。"; exit 1; }

@@ -1,24 +1,80 @@
 # pvm-edid
 
-让 Apple Silicon 的 Mac 经过 USB-C 转 VGA 转接器，稳定输出显像管监视器能接受的画面。为 Sony PVM-D14L5J 写的，换一份 EDID 也能用在别的 CRT 上。
+让 Apple Silicon 的 Mac 经过 USB-C 转 VGA 转接器，在显像管监视器上输出合适的画面。为 Sony PVM-D14L5J 写的，换一份 EDID 也能用在别的 CRT 上。
 
-PVM 的 RGB 输入没有 EDID（显示器告诉电脑自己支持什么的那份数据），转接器就给 Mac 报一份自己的通用列表。macOS 从里面挑出来的分辨率，不是同步不上，就是比例不对。这个工具在运行时把转接器那一路的 EDID 换成自己写的一份，再把显示器切到 960×720 扩展桌面。
+主体是一个菜单栏程序 **Non**（“侬”，我给这台 PVM 起的名字），做三件事：
+
+- **连接。** PVM 的 RGB 输入没有 EDID（显示器告诉电脑自己支持什么的那份数据），转接器就给 Mac 报一份自己的通用列表，macOS 从里面挑出来的分辨率不是同步不上，就是比例不对。Non 把那一路的 EDID 换成自己写的一份，再切到选好的信号；拔插和唤醒之后自动再来一次。
+- **480p 的 4:3 桌面。** 真正的 480 行信号，扫描线是监视器自己扫出来的，桌面比例又是对的。做法见下面。
+- **画面调节。** 高度、宽度、位置、几何、分区的红蓝汇聚、扫描线、伽马，全在 Mac 上算，不动监视器的设置。
 
 ## 使用
 
 1. 装好 Xcode Command Line Tools（没装过的话，第一次运行会自动弹出安装窗口）。
-2. 双击 `pvm-auto.command`。它会编译程序、找到转接器、写入 EDID、切到 960×720。
-3. 重启或重新插拔转接器之后，再双击一次。
-
-第一次遇到不认识的转接器，它会列出所有外接输出让你选一次，之后记在 `adapters.txt` 里自动识别。不要选普通显示器。选错了就运行 `./pvm-edid reset <编号>` 恢复那一路，再把 `adapters.txt` 里对应的一行删掉。
+2. 双击 `pvm-auto.command`。它会编译并打开 Non，Non 随即找到转接器、写入 EDID、切到 960×720。
+3. 之后都在菜单栏里操作。想让它跟着系统启动，勾上“登录时打开”；想装进“应用程序”，运行 `./build.sh install`。
 
 用 Safari 或 Chrome 下载 zip 的话，macOS 会拦住 `.command` 文件。用 `git clone` 下载就没有这个问题，或者在终端里对解压后的文件夹执行 `xattr -dr com.apple.quarantine <文件夹>`。
 
-也可以自己输命令：
+遇到不认识的转接器，点“手动选转接器……”选一次，之后会记住。不要选普通显示器；选错了点“还原转接器自己的 EDID”。
+
+### 权限
+
+- **录屏**：用 LoDPI 桌面时需要，因为要先读到虚拟屏的画面才能拉伸。画面只在本机处理，不保存、不上传。给了权限之后要重新打开 Non；macOS 以后可能隔一段时间再确认一次。
+- 编译时如果弹出钥匙串，是在用你的 Apple Development 证书签名，点“始终允许”。没有这个证书也能用，只是每次重新编译后，要在系统设置的录屏列表里把 Non 删掉重加一次。
+- **辅助功能**：只有点“搬出被盖住的窗口”时才需要。
+
+## 480p 和 LoDPI 桌面
+
+实测这台 Mac 不输出 56 MHz 以下的像素时钟，所以 640×480 这种标准信号发不出来，480 行的信号至少要 1360 像素宽。可是 macOS 会把 1920×480 当成一块方像素的超宽桌面，到了 4:3 的显像管上，内容就被压扁了。
+
+Non 建一块虚拟屏，让 macOS 在上面按普通的 4:3 排版，再把画面横向拉宽，铺满 1920×480。监视器把它压回 4:3，比例正好还原。
+
+| 桌面 | 自动选的信号 | 横向 | 纵向 |
+| --- | --- | --- | --- |
+| 640×480 | 1920×480 | 3 倍 | 一行对一行 |
+| 720×540 | 1440×480 | 2 倍 | 540 行缩到 480 |
+| 800×600 | 1920×480 | 2.4 倍 | 600 行缩到 480 |
+| 960×720 | 1920×480 | 2 倍 | 720 行缩到 480 |
+| 1024×768 | 1920×480 | 1.875 倍 | 768 行缩到 480 |
+| 1152×864 | 1920×480 | 1.67 倍 | 864 行缩到 480 |
+| 1280×960 | 1920×480 | 1.5 倍 | 两行合一行 |
+| 854×480（16:9） | 1920×480 | 2.25 倍 | 一行对一行 |
+| 960×540（16:9） | 1920×480 | 2 倍 | 540 行缩到 480 |
+| 1280×720（16:9） | 1920×480 | 1.5 倍 | 720 行缩到 480 |
+
+- 640×480 最清楚，也最挤；行数越多地方越大，小字越虚。
+- 也可以自己指定 1920×480、1440×480 或 1360×480。
+- 720p 信号下同样能用这些桌面，低分辨率的画面配 240 或 360 线扫描线很合适。720p 想保持清晰又要调几何，就选 960×720，那是逐点对应的。
+- 监视器切到 16:9 时，在“侬的画面形状”里也选 16:9。桌面和画面形状不一样时会留黑边，不会变形。
+- 从直通换到 LoDPI 时，原来开在监视器上的窗口会被盖住，菜单里会出现“搬出被盖住的窗口”。
+
+## 画面调节
+
+每种信号（720p、480p）各记一套，可以存成预设。
+
+- **画面**：高度、宽度、上下、左右；扫描线和暗线深浅。扫描线按整行对齐，改高度也不会出现摩尔纹。
+- **几何**：顶部收窄、底部收窄（相当于 U.PIN、L.PIN）、梯形、枕形、倾斜、弓形。
+- **汇聚**：把画面分成 3×3 个位置，分别挪动红色和蓝色，去就绿色。
+- **颜色**：伽马、黑位、红绿蓝增益。
+
+软件只能在信号已有的行数里缩小、移动或裁切，不能让显像管扫得更高；上下的黑边要靠监视器自己的 V SIZE。扫描线和颜色在直通时也能用，而且不抓屏；其余几项要先选一档 LoDPI 桌面。
+
+## 限制
+
+- LoDPI 桌面要抓屏再重画，会多出一点延迟，菜单第一行会显示测到的数值。看视频没有感觉，动作游戏不合适。
+- 受版权保护的视频（Netflix、Apple TV+ 等）在 LoDPI 桌面上是黑块，系统不让抓。直通时不受影响。
+- 抓屏期间，屏幕右上角有一个系统的紫色小点，关不掉。
+- **换显示器之前先查它支持的行频。** 这份 EDID 只为 PVM-D14L5J 写。行频超出范围，轻则不同步，老显像管电视和监视器还可能受损。
+- 用到的 IOAVService、CGS 和 CGVirtualDisplay 是 Apple 没有公开的接口，系统更新后可能失效；只支持 Apple Silicon，macOS 14 以上，测过的是 26 和 27。
+- 对转接器的改动不写进硬件，重启或拔插后自动恢复。Non 退出或崩溃时，虚拟屏随之消失。
+- EDID 和信号只在我自己的一台 Mac 和一台监视器上用过；LoDPI 桌面和画面调节目前只对着模拟的监视器测过（见“测试”），真机上可能还有没碰到的问题。
+
+## 命令行
+
+同一个程序带上命令就是命令行工具，`./build.sh` 之后可以直接用 `./pvm-edid`：
 
 ```sh
-clang -fobjc-arc -framework Foundation -framework IOKit -framework CoreGraphics -o pvm-edid pvm-edid.m
-
 ./pvm-edid list                          # 列出外接输出
 ./pvm-edid apply 1 PVM-D14L5J_v3.bin     # 给第 1 路写入 EDID
 ./pvm-edid extend 960x720                # 切到 960×720 扩展桌面
@@ -27,11 +83,11 @@ clang -fobjc-arc -framework Foundation -framework IOKit -framework CoreGraphics 
 ./pvm-edid reset                         # 恢复转接器原来的 EDID
 ```
 
-`run.sh` 和 `modes.sh` 是带提示的版本，分别对应 `apply` 和 `setmode`。
+Non 开着的时候会把信号切回菜单里选的那一种，要用 `extend` 或 `setmode` 就先退出它。`run.sh` 和 `modes.sh` 是带提示的版本，分别对应 `apply` 和 `setmode`。
 
 ## 测试图
 
-`pattern.html` 是调显示器用的测试图：全白、黑条、灰阶、75% 彩条、纯色、网格加圆、汇聚网格、PLUGE。用浏览器打开，拖到显示器上按 F 全屏，按数字键或左右方向键切换。
+菜单里的“测试图”直接铺满监视器，按 Esc 关掉，左右方向键切换：网格加圆、汇聚网格、PLUGE、75% 彩条、灰阶、纯色。不开 Non 的话，用浏览器打开 `pattern.html` 拖过去，按 F 全屏。
 
 ## EDID 里的模式
 
@@ -43,21 +99,18 @@ clang -fobjc-arc -framework Foundation -framework IOKit -framework CoreGraphics 
 | 2880×240 | 15.73 kHz | 60 Hz |
 | 2880×288 | 15.63 kHz | 50 Hz |
 
-960×720 用的是 720p 的时序，只是每行的像素按 4:3 减少；在监视器上把画面高度调到铺满 4:3，圆就是圆的。240 线和 288 线的模式把一行的像素拉得很密，好让转接器的像素时钟不至于太低。
+960×720 用的是 720p 的时序，只是每行的像素按 4:3 减少；在监视器上把画面高度调到铺满 4:3，圆就是圆的。240 线和 288 线的模式把一行的像素拉得很密，好让转接器的像素时钟不至于太低，不过我的 Mac 仍然不肯切过去。
 
-## 注意
+要用在别的显示器上：换掉 `PVM-D14L5J_v3.bin`，再把 `src/pvm.h` 里的 `kPVMVendor`、`kPVMModel` 改成新 EDID 里的厂商和产品编号，程序靠这两个值认出目标显示器。
 
-- **换显示器之前先查它支持的行频。** 这份 EDID 只为 PVM-D14L5J 写。行频超出范围，轻则不同步，老显像管电视和监视器还可能受损。
-- 用到的 IOAVService 和 CGS 是 Apple 没有公开的接口，系统更新后可能失效；只支持 Apple Silicon。
-- 改动只作用于选中的那一路输出，不写进硬件，重启或拔插后自动恢复。
-- 只在我自己的一台 Mac 和一台监视器上用过。
+## 测试
 
-要用在别的显示器上：换掉 `PVM-D14L5J_v3.bin`，再把 `pvm-edid.m` 开头的 `kPVMVendor`、`kPVMModel` 改成新 EDID 里的厂商和产品编号，程序靠这两个值认出目标显示器。
+`tests/run.sh` 先核对换算和着色器，再建一块虚拟屏冒充 PVM，让真的 Non 对着它走一遍，把每块屏幕的样子存成图片。GitHub 上可以在 Actions 里手动运行。
 
 ## 致谢与许可
 
-写入 EDID 的办法来自 danii1 的 [force-edid](https://gist.github.com/danii1/99fa5f849a4d42807418259abfbf03d5)，读取和切换模式的数据结构来自 [displayplacer](https://github.com/jakehilborn/displayplacer)（MIT，© 2015 jakehilborn）。其余代码用 [MIT](LICENSE) 许可。本项目与 Sony 没有关系。
+写入 EDID 的办法来自 danii1 的 [force-edid](https://gist.github.com/danii1/99fa5f849a4d42807418259abfbf03d5)；读取和切换模式的数据结构来自 [displayplacer](https://github.com/jakehilborn/displayplacer)（MIT，© 2015 jakehilborn）；虚拟屏接口的用法参考了 [Chromium](https://source.chromium.org/chromium/chromium/src/+/main:ui/display/mac/test/virtual_display_util_mac.mm) 和 [DeskPad](https://github.com/Stengo/DeskPad)。其余代码用 [MIT](LICENSE) 许可。本项目与 Sony 没有关系。
 
 ---
 
-**In English.** A small Objective-C tool for Apple Silicon Macs that overrides the EDID of one USB-C to VGA adapter at runtime and switches a CRT monitor to 960×720 as an extended desktop. The bundled EDID is for the Sony PVM-D14L5J: check your monitor's horizontal scan range before using it with anything else, because an unsupported rate can damage old CRTs. It relies on private macOS APIs, changes only the output you pick, and is undone by a restart, a replug or `./pvm-edid reset`.
+**In English.** A menu-bar app for Apple Silicon Macs that drives a CRT monitor through a USB-C to VGA adapter. It overrides the adapter's EDID at runtime, keeps the chosen signal across replugs and sleep, and can lay the desktop out on a low-resolution virtual screen that is stretched onto a real 480-line signal, so a 4:3 tube shows square pixels with its own scanlines. Size, geometry, per-region convergence, scanlines and gamma are adjusted in a Metal shader. The bundled EDID is for the Sony PVM-D14L5J: check your monitor's horizontal scan range before using it with anything else, because an unsupported rate can damage old CRTs. It relies on private macOS APIs, changes only the output you pick, and is undone by a restart, a replug or `./pvm-edid reset`. The interface is in Chinese.

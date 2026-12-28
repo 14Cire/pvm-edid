@@ -1,17 +1,7 @@
 #!/bin/bash
-# Manual version of pvm-auto.command: list external outputs, apply the PVM EDID to the one you pick.
+# Manual version of what the app does on its own: list external outputs, apply the PVM EDID to the one you pick.
 cd "$(dirname "$0")" || exit 1
-
-if ! xcode-select -p >/dev/null 2>&1; then
-    echo "需要先安装 Xcode Command Line Tools。马上会弹出苹果的安装窗口，装完后再运行一次同一条命令。"
-    xcode-select --install
-    exit 1
-fi
-
-if [ ! -x ./pvm-edid ] || [ pvm-edid.m -nt pvm-edid ]; then
-    echo "正在编译 pvm-edid ……"
-    clang -fobjc-arc -framework Foundation -framework IOKit -framework CoreGraphics -o pvm-edid pvm-edid.m || exit 1
-fi
+[ -x ./pvm-edid ] || ./build.sh || exit 1
 
 echo
 echo "外接显示器列表："
